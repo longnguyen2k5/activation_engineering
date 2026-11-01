@@ -36,6 +36,7 @@ class ActivationExtractor:
         batch_size: int = 4,
         layers: list[int] | None = None,
         token_position: int = -1,
+        max_length: int = 512,
     ) -> torch.Tensor:
         target_layers = layers if layers is not None else list(range(self.num_layers))
         formatted_prompts = self.format_prompts(prompts)
@@ -44,6 +45,11 @@ class ActivationExtractor:
 
         original_padding = self.tokenizer.padding_side
         self.tokenizer.padding_side = "left"
+
+        # Sử dụng trực tiếp backbone model (tránh lm_head chiếu sang vocab_size 152k gây OOM)
+        backbone = getattr(
+            self.model, "model", getattr(self.model, "transformer", self.model)
+        )
 
         try:
             for i in tqdm(
@@ -56,9 +62,10 @@ class ActivationExtractor:
                     return_tensors="pt",
                     padding=True,
                     truncation=True,
+                    max_length=max_length,
                 ).to(self.device)
 
-                outputs = self.model(**inputs, output_hidden_states=True)
+                outputs = backbone(**inputs, output_hidden_states=True)
                 # outputs.hidden_states shape: (num_layers + 1, batch_size, seq_len, hidden_dim)
                 hidden_states = outputs.hidden_states[1:]  # Exclude the embedding layer
 

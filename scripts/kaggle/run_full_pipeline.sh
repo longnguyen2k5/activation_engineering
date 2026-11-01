@@ -12,6 +12,8 @@
 
 set -e
 
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+
 # Tự động xác định thư mục gốc của repository (ae_workspace), đảm bảo không bao giờ bị sai thư mục trên Kaggle
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"

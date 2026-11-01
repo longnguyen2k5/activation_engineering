@@ -7,6 +7,8 @@
 
 set -e
 
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+
 # Tự động chuyển về thư mục gốc repository
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
@@ -14,7 +16,7 @@ cd "$REPO_ROOT"
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
 STRENGTHS="0.0,0.5,1.0,1.5,2.0,2.5,3.0"
-BATCH_SIZE=8
+BATCH_SIZE=4
 MAX_NEW_TOKENS=128
 DEVICE="auto"
 DTYPE="float16"
