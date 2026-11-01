@@ -18,3 +18,4 @@ python scripts/evaluate/find_failures.py \
     --model_name "$MODEL_SUBDIR" \
     --strength "$STRENGTH" \
     --limit "$LIMIT"
+

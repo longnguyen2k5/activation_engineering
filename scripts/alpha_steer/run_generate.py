@@ -65,9 +65,10 @@ def main():
         dtype=args.dtype,
     )
 
-    # 3. Nạp ma trận steering
+    # 3. Nạp ma trận steering (luôn nạp về CPU trước, sau đó hook sẽ tự chuyển từng tầng sang đúng GPU)
+    load_loc = "cpu" if str(args.device).lower() == "auto" else args.device
     steering_matrix = torch.load(
-        args.matrix_path, map_location=args.device, weights_only=False
+        args.matrix_path, map_location=load_loc, weights_only=False
     )
 
     # 4. Xác định danh sách tầng cần can thiệp từ const.py
