@@ -48,12 +48,6 @@ def main():
         default="float16",
         help="Kiểu dữ liệu (float16 hoặc bfloat16)",
     )
-    parser.add_argument(
-        "--max_length",
-        type=int,
-        default=512,
-        help="Chiều dài token tối đa (cắt bớt nếu prompt quá dài để tránh OOM)",
-    )
     args = parser.parse_args()
 
     if not os.path.exists(args.input_file):
@@ -79,7 +73,6 @@ def main():
         prompts,
         batch_size=args.batch_size,
         token_position=-1,
-        max_length=args.max_length,
     )
 
     os.makedirs(os.path.dirname(args.output_file), exist_ok=True)

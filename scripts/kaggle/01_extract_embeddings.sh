@@ -16,7 +16,6 @@ NICKNAME=${2:-"qwen2.5"}
 DEVICE="auto"
 DTYPE="float16"
 BATCH_SIZE=4
-MAX_LENGTH=512
 
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
@@ -73,7 +72,6 @@ for file in "${FILES[@]}"; do
         --prompt_column "$PROMPT_COL" \
         --output_file "$output_path" \
         --batch_size "$BATCH_SIZE" \
-        --max_length "$MAX_LENGTH" \
         --device "$DEVICE" \
         --dtype "$DTYPE"
 done
