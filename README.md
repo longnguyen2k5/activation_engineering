@@ -66,13 +66,32 @@ On Kaggle, create a new notebook with:
 
 ### 2. Run 1-Click Pipeline
 In a notebook cell, run:
-```bash
-# 1. Clone repository & install dependencies
-!git clone https://github.com/longnguyen2k5/activation_engineering.git
-%cd activation_engineering
+```python
+import os
+from kaggle_secrets import UserSecretsClient
+
+# 1. Load Secrets
+user_secrets = UserSecretsClient()
+github_token = user_secrets.get_secret("github_api_key")
+hf_token = user_secrets.get_secret("HF_TOKEN")
+
+# 2. Configure Hugging Face Token in Environment
+os.environ["HF_TOKEN"] = hf_token
+os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token
+
+# 3. Clone Repository & Install Dependencies
+%cd /kaggle/working
+repo_dir = "/kaggle/working/activation_engineering"
+if not os.path.exists(repo_dir):
+    !git clone https://{github_token}@github.com/longnguyen2k5/activation_engineering.git
+else:
+    %cd {repo_dir}
+    !git pull
+
+%cd /kaggle/working/activation_engineering
 !pip install -r requirements.txt
 
-# 2. Execute end-to-end 1-click pipeline (Qwen2.5-7B-Instruct)
+# 4. Execute end-to-end 1-click pipeline (Qwen2.5-7B-Instruct)
 !bash scripts/kaggle/run_full_pipeline.sh "Qwen/Qwen2.5-7B-Instruct" "qwen2.5"
 ```
 *(To run on Llama-3.1-8B-Instruct, pass `"meta-llama/Llama-3.1-8B-Instruct" "llama3.1"`).*
@@ -118,3 +137,4 @@ for img in sorted(glob.glob("figures/alpha_steer/*.png")):
 ## 📜 Citation & References
 * **AlphaSteer**: Robust and Steerable Activation Engineering for Large Language Models.
 * **Representation Engineering (RepE)**: A Top-Down Approach to AI Transparency and Safety.
+

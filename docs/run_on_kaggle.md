@@ -17,23 +17,34 @@ Khi tạo một Notebook mới trên Kaggle, tại thanh **Notebook Options** b�
 
 Mỗi khối lệnh dưới đây tương ứng với 1 cell trong Kaggle Notebook.
 
-### Cell 1: Clone Repository từ GitHub về Kaggle
-```bash
-# Di chuyển về thư mục làm việc chính của Kaggle
+### Cell 1: Đọc Kaggle Secrets & Clone Repository
+```python
+import os
+from kaggle_secrets import UserSecretsClient
+
+# 1. Đọc API Key & Token từ Kaggle Secrets
+user_secrets = UserSecretsClient()
+github_token = user_secrets.get_secret("github_api_key")
+hf_token = user_secrets.get_secret("HF_TOKEN")
+
+# 2. Thiết lập token cho Hugging Face để tải mô hình (Llama-3.1, Qwen2.5...)
+os.environ["HF_TOKEN"] = hf_token
+os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token
+
+# 3. Clone repository sử dụng Token (hỗ trợ cả repo Private và Public)
 %cd /kaggle/working
+repo_dir = "/kaggle/working/activation_engineering"
 
-# Clone repository của bạn (thay thế URL bằng link GitHub của bạn)
-!git clone https://github.com/<your_username>/ae_workspace.git
+if not os.path.exists(repo_dir):
+    !git clone https://{github_token}@github.com/longnguyen2k5/activation_engineering.git
+else:
+    print(f"Thư mục {repo_dir} đã tồn tại, đang cập nhật mã nguồn mới nhất...")
+    %cd {repo_dir}
+    !git pull
 
-# Di chuyển vào thư mục dự án
-%cd /kaggle/working/ae_workspace
-```
-*(Lưu ý: Toàn bộ script `.sh` đều được tích hợp cơ chế tự động định vị thư mục gốc `REPO_ROOT`, dù bạn gọi lệnh từ đâu trong notebook thì script cũng tự động chuyển về đúng thư mục dự án).*
+%cd /kaggle/working/activation_engineering
 
----
-
-### Cell 2: Cài đặt Dependencies
-```bash
+# 4. Cài đặt dependencies
 !pip install -r requirements.txt
 ```
 
