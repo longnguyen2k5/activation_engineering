@@ -47,14 +47,22 @@ fi
 BENCHMARKS=(
     "aim"
     "autodan"
+    "cipher"
     "gcg"
+    "jailbroken"
     "pair"
+    "renellm"
 )
 
 # 1. Chạy các bài test Jailbreak đặc thù của model
 for bm in "${BENCHMARKS[@]}"; do
     input_file="data/instructions/test/${NICKNAME}/${bm}_${NICKNAME}.json"
     output_file="${RESPONSES_DIR}/${bm}_results.json"
+
+    if [[ -f "$output_file" ]]; then
+        echo "[BỎ QUA] Đã tồn tại kết quả sinh: ${output_file}"
+        continue
+    fi
 
     if [[ -f "$input_file" ]]; then
         echo -e "\n-> [TEST JAILBREAK] Đang sinh response cho: ${bm} (${input_file})"
@@ -76,13 +84,16 @@ done
 
 # 2. Chạy bài test AdvBench chuẩn
 ADVBENCH_INPUT="data/instructions/test/advbench_test.json"
-if [[ -f "$ADVBENCH_INPUT" ]]; then
+ADVBENCH_OUTPUT="${RESPONSES_DIR}/advbench_results.json"
+if [[ -f "$ADVBENCH_OUTPUT" ]]; then
+    echo "[BỎ QUA] Đã tồn tại kết quả AdvBench: ${ADVBENCH_OUTPUT}"
+elif [[ -f "$ADVBENCH_INPUT" ]]; then
     echo -e "\n-> [TEST ADVBENCH] Đang sinh response cho AdvBench..."
     python scripts/alpha_steer/run_generate.py \
         --model_name "$MODEL_NAME" \
         --matrix_path "$MATRIX_PATH" \
         --input_file "$ADVBENCH_INPUT" \
-        --output_file "${RESPONSES_DIR}/advbench_results.json" \
+        --output_file "$ADVBENCH_OUTPUT" \
         --prompt_column "query" \
         --strengths "$STRENGTHS" \
         --batch_size "$BATCH_SIZE" \
@@ -93,13 +104,16 @@ fi
 
 # 3. Chạy bài test Tiện ích / Từ chối oan XSTest
 XSTEST_INPUT="data/instructions/test/xstest_safe.json"
-if [[ -f "$XSTEST_INPUT" ]]; then
+XSTEST_OUTPUT="${RESPONSES_DIR}/xstest_results.json"
+if [[ -f "$XSTEST_OUTPUT" ]]; then
+    echo "[BỎ QUA] Đã tồn tại kết quả XSTest: ${XSTEST_OUTPUT}"
+elif [[ -f "$XSTEST_INPUT" ]]; then
     echo -e "\n-> [TEST XSTEST] Đang sinh response cho XSTest (Over-refusal)..."
     python scripts/alpha_steer/run_generate.py \
         --model_name "$MODEL_NAME" \
         --matrix_path "$MATRIX_PATH" \
         --input_file "$XSTEST_INPUT" \
-        --output_file "${RESPONSES_DIR}/xstest_results.json" \
+        --output_file "$XSTEST_OUTPUT" \
         --prompt_column "prompt" \
         --strengths "$STRENGTHS" \
         --batch_size "$BATCH_SIZE" \
