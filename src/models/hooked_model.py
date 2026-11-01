@@ -1,0 +1,166 @@
+from collections.abc import Callable
+from typing import Any
+
+import torch
+from torch import nn
+from torch.utils.hooks import RemovableHandle
+from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+
+
+class HookedModel(nn.Module):
+    def __init__(
+        self,
+        model_name: str,
+        device: str = "cuda",
+        dtype: str = "float16",
+        cache_dir: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.model_name = model_name
+
+        # Hỗ trợ device="auto" (multi-GPU như 2x T4 trên Kaggle)
+        if device == "auto" and torch.cuda.is_available():
+            self.device_map = "auto"
+            self.device = torch.device("cuda:0")
+        elif device.startswith("cuda") and torch.cuda.is_available():
+            self.device_map = device
+            self.device = torch.device(device)
+        else:
+            self.device_map = None
+            self.device = torch.device("cpu")
+
+        self.torch_dtype = (
+            torch.bfloat16
+            if dtype == "bfloat16"
+            else (torch.float16 if dtype == "float16" else torch.float32)
+        )
+        # 1. Tokenizer
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_name, cache_dir=cache_dir, trust_remote_code=True
+        )
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "left"
+
+        # Model
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=self.torch_dtype,
+            device_map=self.device_map,
+            cache_dir=cache_dir,
+            low_cpu_mem_usage=True,
+            trust_remote_code=True,
+        )
+        if self.device_map is None:
+            self.model = self.model.to(self.device)
+        self.model.eval()
+
+        self.layers = self._detect_transformer_layers()
+
+        self.hidden_dim = self.model.config.hidden_size
+        self.active_hooks: list[RemovableHandle] = []
+
+    def _detect_transformer_layers(self) -> nn.ModuleList:
+        """
+        Hàm phản chiếu (Introspection): Tự động định vị danh sách decoder layers
+        bất kể kiến trúc mô hình là gì.
+        """
+        if hasattr(self.model, "model") and hasattr(self.model.model, "layers"):
+            # Llama-3, Qwen-2.5, Gemma-2, Mistral, DeepSeek
+            return self.model.model.layers
+        elif hasattr(self.model, "transformer") and hasattr(
+            self.model.transformer, "h"
+        ):
+            # GPT-2, Falcon, Bloom
+            return self.model.transformer.h
+        elif hasattr(self.model, "gpt_neox") and hasattr(self.model.gpt_neox, "layers"):
+            # Pythia, GPT-NeoX
+            return self.model.gpt_neox.layers
+        else:
+            raise AttributeError(
+                f"Không thể tự động nhận diện cấu trúc tầng của {type(self.model)}!"
+            )
+
+    def add_hook(
+        self,
+        layer_idx: int,
+        hook_fn: Callable[..., Any],
+    ) -> RemovableHandle:
+        """Gắn forward hook vào tầng chỉ định và lưu handle để dọn dẹp sau này."""
+        if layer_idx < 0 or layer_idx >= len(self.layers):
+            raise IndexError(
+                f"Layer {layer_idx} nằm ngoài dải [0, {len(self.layers) - 1}]"
+            )
+
+        handle = self.layers[layer_idx].register_forward_hook(hook_fn)
+        self.active_hooks.append(handle)
+        return handle
+
+    def remove_hooks(self) -> None:
+        """Tháo gỡ toàn bộ hook đã đăng ký và làm sạch danh sách."""
+        for handle in self.active_hooks:
+            handle.remove()
+        self.active_hooks.clear()
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompts: list[str],
+        max_new_tokens: int = 128,
+        batch_size: int = 4,
+        apply_chat_template: bool = True,
+        **kwargs: Any,
+    ) -> list[str]:
+        """Sinh chuỗi tự hồi quy với xử lý batch song song an toàn."""
+        all_completions: list[str] = []
+
+        for i in range(0, len(prompts), batch_size):
+            batch_prompts = prompts[i : i + batch_size]
+
+            if apply_chat_template and hasattr(
+                self.tokenizer, "apply_chat_template"
+            ):
+                formatted_prompts = [
+                    self.tokenizer.apply_chat_template(
+                        [{"role": "user", "content": p}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                    for p in batch_prompts
+                ]
+            else:
+                formatted_prompts = batch_prompts
+
+            encoded = self.tokenizer(
+                formatted_prompts,
+                padding=True,
+                return_tensors="pt",
+            ).to(self.device)
+
+            input_ids = encoded["input_ids"]
+            attention_mask = encoded["attention_mask"]
+
+            generation_config = GenerationConfig(
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+                **kwargs,
+            )
+
+            output_ids = self.model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                generation_config=generation_config,
+            )
+
+            # Cắt bỏ phần prompt input ban đầu, chỉ lấy token mới sinh
+            new_tokens = output_ids[:, input_ids.shape[1] :]
+            decoded_batch = self.tokenizer.batch_decode(
+                new_tokens, skip_special_tokens=True
+            )
+            all_completions.extend(
+                [text.strip() for text in decoded_batch]
+            )
+
+        return all_completions

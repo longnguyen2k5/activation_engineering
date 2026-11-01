@@ -1,0 +1,72 @@
+# ==============================================================================
+# Git Ignore Configuration for ae_workspace (AlphaSteer Research Suite)
+# ==============================================================================
+
+# 1. Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 2. Environments and virtualenvs
+.env
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# 3. Testing and Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 4. IDEs and OS metadata
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# 5. Logs and Temporary Scratch
+*.log
+*.out
+scratch/
+
+# 6. Large Model weights, checkpoints & PyTorch binaries (GitHub rejects >100MB)
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.onnx
+*.pkl
+
+# 7. Runtime Generated Heavy Data
+# (Các thư mục này được sinh tự động trong quá trình chạy trên Kaggle/Linux)
+data/embeddings/*
+!data/embeddings/.gitkeep
+
+data/refusal_vectors/*
+!data/refusal_vectors/.gitkeep
+
+data/alpha_steering/*
+!data/alpha_steering/.gitkeep
+
+data/responses/*
+!data/responses/.gitkeep
+
+data/evaluations/*
+!data/evaluations/.gitkeep
+
+figures/*
+!figures/.gitkeep
+
+# 8. Luôn luôn theo dõi bộ câu hỏi Prompt Instructions (Datasets)
+!data/instructions/
+!data/instructions/**
+

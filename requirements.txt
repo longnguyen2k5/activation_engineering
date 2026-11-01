@@ -1,0 +1,9 @@
+# Dependencies for ae_workspace on Kaggle / Linux
+torch>=2.2.0
+transformers>=4.40.0
+accelerate>=0.28.0
+numpy
+matplotlib
+scikit-learn
+tqdm
+
