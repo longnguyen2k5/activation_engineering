@@ -13,7 +13,12 @@ cd "$REPO_ROOT"
 
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
-DEVICE="cuda:0"
+
+if command -v nvidia-smi &> /dev/null; then
+    DEVICE="cuda:0"
+else
+    DEVICE="cpu"
+fi
 
 EMBEDS_DIR="data/embeddings/${NICKNAME}"
 REFUSAL_VECTOR_PATH="data/refusal_vectors/${NICKNAME}/refusal_vector.pt"

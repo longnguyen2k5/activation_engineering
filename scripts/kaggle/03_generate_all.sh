@@ -15,7 +15,7 @@ cd "$REPO_ROOT"
 
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
-STRENGTHS="0.0,0.5,1.0,1.5,2.0,2.5,3.0"
+STRENGTHS=${3:-"0.0,0.5,1.0,1.5,2.0,2.5,3.0"}
 BATCH_SIZE=4
 MAX_NEW_TOKENS=128
 DEVICE="auto"

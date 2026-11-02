@@ -113,10 +113,15 @@ class HookedModel(nn.Module):
     ) -> list[str]:
         """Sinh chuỗi tự hồi quy với xử lý batch song song an toàn."""
         if prompts is None:
-            prompts = kwargs.get("formatted_prompt") or kwargs.get("formatted_prompts")
+            prompts = kwargs.pop("formatted_prompt", None) or kwargs.pop("formatted_prompts", None)
+        else:
+            kwargs.pop("formatted_prompt", None)
+            kwargs.pop("formatted_prompts", None)
+
         if prompts is None:
             raise ValueError("Cần truyền danh sách câu hỏi qua tham số 'prompts'.")
 
+        self.tokenizer.padding_side = "left"
         all_completions: list[str] = []
 
         for i in range(0, len(prompts), batch_size):

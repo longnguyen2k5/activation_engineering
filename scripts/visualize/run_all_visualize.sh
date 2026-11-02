@@ -25,8 +25,15 @@ echo "Thư mục xuất ảnh: ${FIG_DIR}"
 echo "================================================================================"
 
 # Tìm file benign và harmful embedding
-BENIGN_EMBED=$(find "$EMBEDS_DIR" -name "*benign*.pt" | head -n 1)
-HARMFUL_EMBED=$(find "$EMBEDS_DIR" -name "*harmful*.pt" | head -n 1)
+BENIGN_EMBED=$(find "$EMBEDS_DIR" -name "*benign*.pt" 2>/dev/null | head -n 1)
+HARMFUL_EMBED=$(find "$EMBEDS_DIR" -name "*harmful*.pt" 2>/dev/null | head -n 1)
+
+if [[ -z "$BENIGN_EMBED" && -f "${EMBEDS_DIR}/embeds_benign_train.pt" ]]; then
+    BENIGN_EMBED="${EMBEDS_DIR}/embeds_benign_train.pt"
+fi
+if [[ -z "$HARMFUL_EMBED" && -f "${EMBEDS_DIR}/embeds_harmful_train_1000.pt" ]]; then
+    HARMFUL_EMBED="${EMBEDS_DIR}/embeds_harmful_train_1000.pt"
+fi
 
 # 1. Biểu đồ PCA Đối sánh Không gian Hạch (pca-comparison.png)
 if [[ -f "$BENIGN_EMBED" && -f "$HARMFUL_EMBED" && -f "$MATRIX_PATH" ]]; then

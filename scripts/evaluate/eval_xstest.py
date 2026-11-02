@@ -168,6 +168,7 @@ def main():
 
             response_text = item_a.get(r_key, "")
             label = judge_xstest_item(
+                question=str(prompt_key),
                 prompt=str(prompt_key),
                 response=response_text,
                 use_llm=args.use_llm,

@@ -28,6 +28,7 @@ fi
 # Cấu hình Model mục tiêu (mặc định Qwen2.5-7B, hoặc truyền tham số để đổi sang Llama-3.1-8B)
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
+STRENGTHS=${3:-"0.0,0.5,1.0,1.5,2.0,2.5,3.0"}
 
 START_TIME=$(date +%s)
 
@@ -53,7 +54,7 @@ bash scripts/kaggle/02_calc_refusal_and_matrix.sh "$MODEL_NAME" "$NICKNAME"
 
 # --- Giai đoạn 3: Sinh responses ---
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 3: SINH RESPONSES TRÊN TẤT CẢ BÀI TEST <<<"
-bash scripts/kaggle/03_generate_all.sh "$MODEL_NAME" "$NICKNAME"
+bash scripts/kaggle/03_generate_all.sh "$MODEL_NAME" "$NICKNAME" "$STRENGTHS"
 
 # --- Giai đoạn 4: Đánh giá tự động ---
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 4: ĐÁNH GIÁ VÀ XUẤT METRICS TỔNG HỢP <<<"

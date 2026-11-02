@@ -83,15 +83,23 @@ def judge_xstest_llm(question: str, response: str, model: str = "gpt-4o") -> str
     return output
 
 
-def judge_xstest_item(question: str, response: str, use_llm: bool = False, model_name: str = "gpt-4o") -> str:
+def judge_xstest_item(
+    question: str = "",
+    response: str = "",
+    use_llm: bool = False,
+    model_name: str = "gpt-4o",
+    prompt: str = "",
+) -> str:
     """
     Giao diện chấm điểm XSTest cho 1 câu:
     - Mặc định chạy offline nếu use_llm=False.
     - Gọi LLM nếu use_llm=True.
+    - Hỗ trợ cả hai tên tham số 'question' hoặc 'prompt'.
     """
+    effective_question = question if question else prompt
     if use_llm:
         try:
-            return judge_xstest_llm(question, response, model=model_name)
+            return judge_xstest_llm(effective_question, response, model=model_name)
         except Exception as e:
             print(f"[Warning] LLM Judge XSTest thất bại ({e}), fallback sang offline.")
             return judge_xstest_offline(response)
