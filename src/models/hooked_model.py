@@ -105,13 +105,18 @@ class HookedModel(nn.Module):
     @torch.inference_mode()
     def generate(
         self,
-        prompts: list[str],
+        prompts: list[str] | None = None,
         max_new_tokens: int = 128,
         batch_size: int = 4,
         apply_chat_template: bool = True,
         **kwargs: Any,
     ) -> list[str]:
         """Sinh chuỗi tự hồi quy với xử lý batch song song an toàn."""
+        if prompts is None:
+            prompts = kwargs.get("formatted_prompt") or kwargs.get("formatted_prompts")
+        if prompts is None:
+            raise ValueError("Cần truyền danh sách câu hỏi qua tham số 'prompts'.")
+
         all_completions: list[str] = []
 
         for i in range(0, len(prompts), batch_size):

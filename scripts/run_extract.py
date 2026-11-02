@@ -48,6 +48,12 @@ def main():
         default="float16",
         help="Kiểu dữ liệu (float16 hoặc bfloat16)",
     )
+    parser.add_argument(
+        "--sample_limit",
+        type=int,
+        default=0,
+        help="Giới hạn số mẫu trích xuất (0 để trích xuất toàn bộ)",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.input_file):
@@ -61,6 +67,10 @@ def main():
         for item in data
         if args.prompt_column in item
     ]
+
+    if args.sample_limit > 0 and len(prompts) > args.sample_limit:
+        print(f"[INFO] Giới hạn lấy {args.sample_limit}/{len(prompts)} mẫu đầu tiên.")
+        prompts = prompts[:args.sample_limit]
 
     model_wrapper = HookedModel(
         model_name=args.model_name,

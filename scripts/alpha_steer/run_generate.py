@@ -106,9 +106,10 @@ def main():
             )
 
         completions = model_wrapper.generate(
-            formatted_prompt=formatted_prompts,
+            prompts=formatted_prompts,
             max_new_tokens=args.max_new_tokens,
             batch_size=args.batch_size,
+            apply_chat_template=False,
         )
 
         # Lưu vào key tương ứng format của tác giả: response_strength:X
