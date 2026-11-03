@@ -23,7 +23,7 @@ echo "      PID STEERING 1-CLICK PIPELINE (ICLR 2026) TRÊN KAGGLE DUAL GPU T4 x
 echo "Model       : ${MODEL_NAME}"
 echo "Nickname    : ${NICKNAME}"
 echo "Dải Góc quay: ${DEGREES}°"
-echo "Chế độ Loop : ${LOOP_MODE.upper()}"
+echo "Chế độ Loop : $(echo "$LOOP_MODE" | tr '[:lower:]' '[:upper:]')"
 echo "Thư mục gốc : $(pwd)"
 echo "Thời gian   : $(date)"
 echo "################################################################################"

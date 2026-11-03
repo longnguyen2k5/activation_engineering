@@ -31,7 +31,7 @@ echo "==========================================================================
 echo "    [KAGGLE PID STEERING GIAI ĐOẠN 2] TÍNH TOÁN VECTOR CAN THIỆP PID (ICLR 2026)"
 echo "Model       : ${MODEL_NAME}"
 echo "Nickname    : ${NICKNAME}"
-echo "Chế độ      : ${LOOP_MODE.upper()}"
+echo "Chế độ      : $(echo "$LOOP_MODE" | tr '[:lower:]' '[:upper:]')"
 echo "Thiết bị    : ${DEVICE}"
 echo "Output File : ${OUTPUT_FILE}"
 echo "================================================================================"

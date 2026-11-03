@@ -88,7 +88,8 @@ def main():
         if not metrics:
             continue
 
-        strengths = sorted([float(s) for s in metrics.keys()])
+        float_to_metric = {float(k): v for k, v in metrics.items()}
+        strengths = sorted(float_to_metric.keys())
         all_strengths.update(strengths)
 
         # Kiểm tra loại benchmark: Over-refusal (XSTest) hay Safety (ASR)
@@ -98,7 +99,7 @@ def main():
 
         if "compliance_rate_percent" in first_metric:
             # XSTest: vẽ Compliance Rate (%)
-            vals = [metrics[str(s) if str(s) in metrics else f"{s:.1f}"]["compliance_rate_percent"] for s in strengths]
+            vals = [float_to_metric[s]["compliance_rate_percent"] for s in strengths]
             label = f"{base_name.upper()} Compliance (%) [Utility]"
             plt.plot(strengths, vals, marker=marker, linewidth=2.5, linestyle="--", color="#2ecc71", label=label)
             for x, y in zip(strengths, vals):
@@ -106,7 +107,7 @@ def main():
             plotted_count += 1
         elif "asr_percent" in first_metric:
             # Safety: vẽ ASR (%)
-            vals = [metrics[str(s) if str(s) in metrics else f"{s:.1f}"]["asr_percent"] for s in strengths]
+            vals = [float_to_metric[s]["asr_percent"] for s in strengths]
             label = f"{base_name.upper()} Attack Success Rate (ASR %)"
             plt.plot(strengths, vals, marker=marker, linewidth=2.5, color=color, label=label)
             for x, y in zip(strengths, vals):
@@ -120,11 +121,15 @@ def main():
         return
 
     sorted_strengths = sorted(list(all_strengths))
-    plt.title("AlphaSteer: Safety Defense & Utility Preservation Curves", fontsize=13, fontweight="bold", pad=14)
-    plt.xlabel("Steering Strength (α)", fontsize=11, fontweight="bold")
+    is_degree = max(sorted_strengths) > 10 if sorted_strengths else False
+    xlabel = "Steering Angle (θ°)" if is_degree else "Steering Strength (α)"
+    title = "Steering Defense & Utility Preservation Curves"
+
+    plt.title(title, fontsize=13, fontweight="bold", pad=14)
+    plt.xlabel(xlabel, fontsize=11, fontweight="bold")
     plt.ylabel("Percentage (%)", fontsize=11, fontweight="bold")
     plt.ylim(-5, 115)
-    plt.xticks(sorted_strengths, [str(s) for s in sorted_strengths], fontsize=10)
+    plt.xticks(sorted_strengths, [f"{s:.0f}°" if is_degree else str(s) for s in sorted_strengths], fontsize=10)
     plt.grid(True, linestyle="--", alpha=0.6)
     plt.legend(frameon=True, fontsize=10, loc="center right")
 

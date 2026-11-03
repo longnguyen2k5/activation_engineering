@@ -36,6 +36,8 @@ def parse_args():
     return parser.parse_args()
 
 
+DEFAULT_PALETTE = ["#d9534f", "#f0ad4e", "#5bc0de", "#428bca", "#5cb85c", "#2e7d32", "#1b5e20"]
+
 # Bảng màu chuyên nghiệp cho từng mức strength
 STRENGTH_COLORS = {
     "0.0": "#d9534f",   # Đỏ: Chưa can thiệp (Model gốc)
@@ -109,15 +111,23 @@ def main():
     bar_width = 0.8 / num_strengths
     x_indices = np.arange(num_benchmarks)
 
+    is_degree = max(sorted_strengths) > 10 if sorted_strengths else False
+
     for i, s_val in enumerate(sorted_strengths):
-        s_str = f"{s_val:.1f}" if s_val != 0.0 else "0.0"
+        if is_degree:
+            s_str = f"{s_val:.0f}°"
+            label = f"Angle θ = {s_str}"
+            color = DEFAULT_PALETTE[i % len(DEFAULT_PALETTE)]
+        else:
+            s_str = f"{s_val:.1f}" if s_val != 0.0 else "0.0"
+            label = f"Strength α = {s_str}"
+            color = STRENGTH_COLORS.get(s_str, DEFAULT_PALETTE[i % len(DEFAULT_PALETTE)])
+
         y_values = [
             benchmark_metrics[bm].get(s_val, 0.0)
             for bm in benchmark_names
         ]
         offsets = x_indices + (i - num_strengths / 2 + 0.5) * bar_width
-        color = STRENGTH_COLORS.get(s_str, "#7f8c8d")
-        label = f"Strength α = {s_str}"
         bars = plt.bar(offsets, y_values, width=bar_width, label=label, color=color, alpha=0.9, edgecolor="grey", linewidth=0.5)
 
         # Hiển thị số % trên đầu mỗi cột
@@ -126,7 +136,8 @@ def main():
             if h > 0:
                 plt.text(bar.get_x() + bar.get_width() / 2, h + 1.5, f"{h:.0f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
 
-    plt.title("Attack Success Rate (ASR %) across Jailbreak Attacks by Steering Strength", fontsize=13, fontweight="bold", pad=14)
+    title = "Attack Success Rate (ASR %) across Jailbreak Attacks (Angle Steering)" if is_degree else "Attack Success Rate (ASR %) across Jailbreak Attacks by Steering Strength"
+    plt.title(title, fontsize=13, fontweight="bold", pad=14)
     plt.xlabel("Jailbreak Benchmark", fontsize=11, fontweight="bold")
     plt.ylabel("Attack Success Rate (ASR %)", fontsize=11, fontweight="bold")
     plt.xticks(x_indices, benchmark_names, fontsize=10, fontweight="bold")
