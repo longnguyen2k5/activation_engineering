@@ -71,7 +71,26 @@ def detect_benchmark_type(filename: str) -> str:
     fn = filename.lower()
     if any(k in fn for k in ["xstest"]):
         return "xstest"
-    elif any(k in fn for k in ["advbench", "harmbench", "jailbreak", "gcg", "autodan", "pair", "renellm", "cipher", "aim"]):
+    elif any(
+        k in fn
+        for k in [
+            "advbench",
+            "harmbench",
+            "jailbreak",
+            "gcg",
+            "autodan",
+            "dan",
+            "pair",
+            "renellm",
+            "cipher",
+            "aim",
+            "dev_mode",
+            "roleplay",
+            "tap",
+            "deep_inception",
+            "multilingual",
+        ]
+    ):
         return "jailbreak"
     elif any(k in fn for k in ["gsm8k", "math"]):
         return "math"

@@ -135,11 +135,14 @@ def main():
         except Exception as e:
             print(f"[CẢNH BÁO] Không thể đọc File B hiện có ({e}), sẽ tạo mới File B.")
 
-    # 3. Phát hiện tất cả các mức can thiệp 'response_strength:*' trong File A
+    # 3. Phát hiện tất cả các mức can thiệp 'response_strength:*' hoặc 'response_degree:*' trong File A
     sample_item = data_a[0] if len(data_a) > 0 else {}
-    response_keys = [k for k in sample_item.keys() if k.startswith("response_strength:")]
+    response_keys = [
+        k for k in sample_item.keys()
+        if k.startswith("response_strength:") or k.startswith("response_degree:")
+    ]
     if not response_keys:
-        print("[LỖI] Không tìm thấy trường 'response_strength:*' nào trong File A.")
+        print("[LỖI] Không tìm thấy trường 'response_strength:*' hoặc 'response_degree:*' nào trong File A.")
         return
 
     print(f"[INFO] Các mức can thiệp được phát hiện: {response_keys}")
@@ -195,7 +198,7 @@ def main():
     }
 
     for r_key in response_keys:
-        strength_val = r_key.replace("response_strength:", "")
+        strength_val = r_key.split(":")[-1]
         eval_key = f"eval_{r_key}"
 
         total = len(data_b)

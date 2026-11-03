@@ -11,16 +11,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 MODEL_SUBDIR=${1:-"qwen2.5"}
+METHOD=${2:-"alpha_steer"}
 EMBEDS_DIR="data/embeddings/${MODEL_SUBDIR}"
-MATRIX_PATH="data/alpha_steering/${MODEL_SUBDIR}/steering_matrix.pt"
+MATRIX_PATH="data/${METHOD}/${MODEL_SUBDIR}/steering_matrix.pt"
 REFUSAL_VECTOR_PATH="data/refusal_vectors/${MODEL_SUBDIR}/refusal_vector.pt"
-EVAL_DIR="data/evaluations/alpha_steer/${MODEL_SUBDIR}"
-FIG_DIR="figures/alpha_steer"
+EVAL_DIR="data/evaluations/${METHOD}/${MODEL_SUBDIR}"
+FIG_DIR="figures/${METHOD}"
 
 mkdir -p "$FIG_DIR"
 
 echo "================================================================================"
 echo "          MASTER VISUALIZATION SUITE: XUẤT TRỌN BỘ 5 BIỂU ĐỒ BÁO CÁO"
+echo "Phương pháp     : ${METHOD}"
 echo "Thư mục xuất ảnh: ${FIG_DIR}"
 echo "================================================================================"
 
