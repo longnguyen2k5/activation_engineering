@@ -14,13 +14,16 @@ NICKNAME=${2:-"qwen2.5"}
 LOOP_MODE=${3:-"causal"}
 
 if command -v nvidia-smi &> /dev/null; then
-    DEVICE="cuda:0"
+    DEVICE="auto"
 else
     DEVICE="cpu"
 fi
 
 HARMFUL_EMBEDS="data/embeddings/${NICKNAME}/embeds_harmful_train_1000.pt"
-BENIGN_JSON="data/instructions/train/benign_train.json"
+BENIGN_JSON="data/instructions/train_val/benign_train.json"
+if [[ ! -f "$BENIGN_JSON" && -f "data/instructions/train/benign_train.json" ]]; then
+    BENIGN_JSON="data/instructions/train/benign_train.json"
+fi
 BENIGN_EMBEDS="data/embeddings/${NICKNAME}/embeds_benign_train.pt"
 OUTPUT_FILE="data/pid_steering/${NICKNAME}/pid_vectors.pt"
 

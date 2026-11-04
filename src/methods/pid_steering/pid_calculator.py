@@ -170,8 +170,9 @@ def compute_pid_vectors_causal(
             def make_hook(u_vec):
                 def hook_fn(module, input, output):
                     hidden = output[0] if isinstance(output, tuple) else output
-                    # Thêm vector u vào token cuối cùng hoặc broadcast
-                    u_norm = u_vec / (torch.norm(u_vec) + 1e-8)
+                    # Thêm vector u vào token cuối cùng hoặc broadcast (bảo đảm đồng bộ device/dtype)
+                    u_norm = u_vec.to(device=hidden.device, dtype=hidden.dtype)
+                    u_norm = u_norm / (torch.norm(u_norm) + 1e-8)
                     hidden = hidden - u_norm.unsqueeze(0).unsqueeze(0)
                     return (hidden,) + output[1:] if isinstance(output, tuple) else hidden
                 return hook_fn
@@ -226,6 +227,8 @@ def compute_pid_vectors_causal(
         active_directions[l] = u_l
 
         progress_bar.set_postfix({"layer": l, "u_norm": f"{torch.norm(u_l).item():.4f}"})
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # Dọn dẹp hook tạm thời
     hooked_model.remove_hooks()

@@ -15,6 +15,7 @@ MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
 DEGREES=${3:-"0,15,30,45,60,75,90"}
 LOOP_MODE=${4:-"causal"}
+NUM_SAMPLES=${5:-""}
 
 START_TIME=$(date +%s)
 
@@ -24,6 +25,7 @@ echo "Model       : ${MODEL_NAME}"
 echo "Nickname    : ${NICKNAME}"
 echo "Dải Góc quay: ${DEGREES}°"
 echo "Chế độ Loop : $(echo "$LOOP_MODE" | tr '[:lower:]' '[:upper:]')"
+echo "Số mẫu Loop : ${NUM_SAMPLES:-'Toàn bộ dataset'}"
 echo "Thư mục gốc : $(pwd)"
 echo "Thời gian   : $(date)"
 echo "################################################################################"
@@ -38,7 +40,7 @@ bash scripts/kaggle/01_extract_embeddings.sh "$MODEL_NAME" "$NICKNAME"
 
 # Giai đoạn 2: Tính toán vector PID Steering
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 2: TÍNH VECTOR CAN THIỆP PID STEERING <<<"
-bash scripts/kaggle/pid_steer/02_calc_pid_vector.sh "$MODEL_NAME" "$NICKNAME" "$LOOP_MODE"
+bash scripts/kaggle/pid_steer/02_calc_pid_vector.sh "$MODEL_NAME" "$NICKNAME" "$LOOP_MODE" "$NUM_SAMPLES"
 
 # Giai đoạn 3: Sinh responses với dải góc quay
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 3: SINH RESPONSES TRÊN TẤT CẢ BÀI TEST <<<"

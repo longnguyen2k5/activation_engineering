@@ -5,7 +5,10 @@ param(
 )
 
 $HarmfulEmbeds = "data/embeddings/$Nickname/embeds_harmful_train_1000.pt"
-$BenignJson = "data/instructions/train/benign_train.json"
+$BenignJson = "data/instructions/train_val/benign_train.json"
+if (-not (Test-Path $BenignJson) -and (Test-Path "data/instructions/train/benign_train.json")) {
+    $BenignJson = "data/instructions/train/benign_train.json"
+}
 $BenignEmbeds = "data/embeddings/$Nickname/embeds_benign_train.pt"
 $OutputFile = "data/pid_steering/$Nickname/pid_vectors.pt"
 

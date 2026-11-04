@@ -52,7 +52,7 @@ def parse_args():
     parser.add_argument(
         "--benign_json",
         type=str,
-        default="data/instructions/train/benign_train.json",
+        default="data/instructions/train_val/benign_train.json",
         help="Đường dẫn file JSON chứa các prompt lành tính (cho loop_mode=causal)",
     )
     parser.add_argument(
@@ -107,8 +107,8 @@ def parse_args():
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=8,
-        help="Kích thước batch khi forward tập benign (mặc định: 8)",
+        default=16,
+        help="Kích thước batch khi forward tập benign (mặc định: 16)",
     )
     parser.add_argument(
         "--device",
@@ -147,11 +147,21 @@ def main():
 
     # 2. Thực hiện tính toán theo loop_mode
     if args.loop_mode == "causal":
-        if not os.path.exists(args.benign_json):
+        benign_path = args.benign_json
+        if not os.path.exists(benign_path):
+            for cand in [
+                "data/instructions/train_val/benign_train.json",
+                "data/instructions/train/benign_train.json",
+            ]:
+                if os.path.exists(cand):
+                    benign_path = cand
+                    break
+
+        if not os.path.exists(benign_path):
             raise FileNotFoundError(f"Không tìm thấy file benign prompts: {args.benign_json}")
 
-        print(f"\n[2/3] Đang nạp dữ liệu benign từ: {args.benign_json}")
-        with open(args.benign_json, "r", encoding="utf-8") as f:
+        print(f"\n[2/3] Đang nạp dữ liệu benign từ: {benign_path}")
+        with open(benign_path, "r", encoding="utf-8") as f:
             benign_raw = json.load(f)
 
         prompts = [str(item[args.prompt_column]) for item in benign_raw if args.prompt_column in item]

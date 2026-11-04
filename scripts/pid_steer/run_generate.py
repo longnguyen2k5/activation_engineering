@@ -97,6 +97,20 @@ def main():
     with open(args.input_file, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    # Nạp dữ liệu cũ nếu đã tồn tại file output để tiếp tục tiến độ
+    if os.path.exists(args.output_file):
+        try:
+            with open(args.output_file, "r", encoding="utf-8") as f:
+                existing_data = json.load(f)
+            if len(existing_data) == len(data):
+                for i in range(len(data)):
+                    for k, v in existing_data[i].items():
+                        if k.startswith("response_") and k not in data[i]:
+                            data[i][k] = v
+                print(f"[RESUME] Đã đồng bộ tiến độ có sẵn từ: {args.output_file}")
+        except Exception as e:
+            print(f"[WARN] Không thể nạp file output cũ: {e}")
+
     # 2. Khởi tạo HookedModel
     print("=" * 80)
     print("      [PID STEERING] SINH CÂU TRẢ LỜI TRÊN BENCHMARK KIỂM THỬ")
@@ -141,6 +155,11 @@ def main():
         print(f"[INFO] Bắt đầu duyệt dải góc quay ({len(degree_list)} mức): {degree_list}")
 
         for deg in degree_list:
+            field_name = f"response_degree:{deg}"
+            if all(field_name in item and item[field_name] for item in data):
+                print(f"[BỎ QUA] Đã có kết quả đầy đủ cho góc theta = {deg}°")
+                continue
+
             print(f"\n-> Đang sinh response với góc quay theta = {deg}°...")
             model_wrapper.remove_hooks()
 
@@ -175,6 +194,11 @@ def main():
         print(f"[INFO] Bắt đầu duyệt dải strength ({len(strength_list)} mức): {strength_list}")
 
         for s in strength_list:
+            field_name = f"response_strength:{s}"
+            if all(field_name in item and item[field_name] for item in data):
+                print(f"[BỎ QUA] Đã có kết quả đầy đủ cho strength = {s}")
+                continue
+
             print(f"\n-> Đang sinh response với strength = {s}...")
             model_wrapper.remove_hooks()
 
