@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Nickname = "qwen2.5",
     [string]$AlphaTarget = "1.5",
     [string]$PidTarget = "45.0"
@@ -26,3 +26,4 @@ python scripts/analysis/diagnose_failures.py `
     --output_dir $OutputDir `
     --alpha_target $AlphaTarget `
     --pid_target $PidTarget
+

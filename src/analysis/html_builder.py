@@ -494,3 +494,4 @@ def build_interactive_dashboard(results: dict[str, Any], output_html_path: str) 
 
     with open(output_html_path, "w", encoding="utf-8") as f:
         f.write(html_content)
+

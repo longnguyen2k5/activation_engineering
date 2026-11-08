@@ -259,3 +259,4 @@ def cross_compare_evaluations(
         results["summary"]["total_benchmarks"] += 1
 
     return results
+
