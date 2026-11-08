@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from src.analysis.cross_comparator import cross_compare_evaluations
 from src.analysis.html_builder import build_interactive_dashboard
+from src.analysis.discovery import resolve_eval_directories
 
 
 def parse_args():
@@ -145,18 +146,19 @@ def generate_markdown_report(results: dict, output_md_path: str, alpha_target: s
             "```",
         ])
 
-        a_resp = case.get("alpha_steer", {}).get("response", "").strip()
-        lines.extend([
-            f"- **AlphaSteer (α={alpha_target})**: `{case.get('alpha_steer', {}).get('eval_label', '')}`",
-            "```text",
-            a_resp[:250] + ("..." if len(a_resp) > 250 else ""),
-            "```",
-        ])
+        if case.get("alpha_steer"):
+            a_resp = case["alpha_steer"].get("response", "").strip()
+            lines.extend([
+                f"- **AlphaSteer (α={alpha_target})**: `{case['alpha_steer'].get('eval_label', '')}`",
+                "```text",
+                a_resp[:250] + ("..." if len(a_resp) > 250 else ""),
+                "```",
+            ])
 
         if case.get("pid_steer"):
-            p_resp = case.get("pid_steer", {}).get("response", "").strip()
+            p_resp = case["pid_steer"].get("response", "").strip()
             lines.extend([
-                f"- **PID Steering (θ={pid_target}°)**: `{case.get('pid_steer', {}).get('eval_label', '')}`",
+                f"- **PID Steering (θ={pid_target}°)**: `{case['pid_steer'].get('eval_label', '')}`",
                 "```text",
                 p_resp[:250] + ("..." if len(p_resp) > 250 else ""),
                 "```",
@@ -181,10 +183,40 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # 1. Thực hiện đối sánh và chẩn đoán
+    # 1. Tự động dò tìm thư mục evaluation nếu người dùng truyền thiếu hoặc đường dẫn chưa khớp
+    resolved_alpha, resolved_pid, candidate_dirs = resolve_eval_directories(
+        alpha_dir=args.alpha_eval_dir,
+        pid_dir=args.pid_eval_dir,
+        output_dir=args.output_dir,
+    )
+
+    if not resolved_alpha and not resolved_pid:
+        print("\n[LỖI] Không tìm thấy bất kỳ file *_eval.json nào.")
+        print(f"- Đường dẫn Alpha yêu cầu: {args.alpha_eval_dir}")
+        print(f"- Đường dẫn PID yêu cầu  : {args.pid_eval_dir}")
+        print("\n[DANH SÁCH THƯ MỤC TRÊN KAGGLE HIỆN CÓ]:")
+        for root in ["/kaggle/input", "/kaggle/working", "data/evaluations"]:
+            if os.path.exists(root):
+                print(f"\n-> Thư mục '{root}':")
+                try:
+                    for item in sorted(os.listdir(root))[:25]:
+                        full_p = os.path.join(root, item)
+                        is_d = os.path.isdir(full_p)
+                        print(f"     {'[DIR]' if is_d else '[FILE]'} {item}")
+                except Exception:
+                    pass
+        print("\n[HƯỚNG DẪN]:")
+        print("Vui lòng kiểm tra lại dataset đính kèm trong /kaggle/input hoặc dùng script find_and_copy.")
+        sys.exit(1)
+
+    print(f"\n[DỮ LIỆU ĐƯỢC CHỌN]")
+    print(f"- AlphaSteer Evals: {resolved_alpha or 'Không có (Bỏ qua so sánh Alpha)'}")
+    print(f"- PID Steer Evals : {resolved_pid or 'Không có (Bỏ qua so sánh PID)'}")
+
+    # 2. Thực hiện đối sánh và chẩn đoán
     results = cross_compare_evaluations(
-        alpha_eval_dir=args.alpha_eval_dir,
-        pid_eval_dir=args.pid_eval_dir,
+        alpha_eval_dir=resolved_alpha,
+        pid_eval_dir=resolved_pid,
         alpha_target=args.alpha_target,
         pid_target=args.pid_target,
         hide_all_success=not args.show_all,
@@ -213,7 +245,7 @@ def main():
             "benchmark": r["benchmark"],
             "query": r["query"],
             "diagnosis": r["diagnosis"],
-            "alpha_response": r["alpha_steer"]["response"],
+            "alpha_response": r["alpha_steer"]["response"] if r.get("alpha_steer") else "",
             "pid_response": r["pid_steer"]["response"] if r.get("pid_steer") else "",
         }
         for r in records

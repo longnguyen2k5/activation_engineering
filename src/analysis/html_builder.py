@@ -397,11 +397,22 @@ def build_case_card_html(record: dict[str, Any]) -> str:
     base_badge_class = "badge-red" if "jailbreak" in base_lbl.lower() else "badge-green"
 
     # Alpha column
-    a_info = record.get("alpha_steer", {})
-    a_text = str(a_info.get("response", "")).replace("<", "&lt;").replace(">", "&gt;")
-    a_lbl = str(a_info.get("eval_label", "unknown"))
-    a_strength = a_info.get("target_strength", "1.5")
-    a_badge_class = "badge-red" if a_info.get("failed") else "badge-green"
+    a_info = record.get("alpha_steer")
+    alpha_html = ""
+    if a_info:
+        a_text = str(a_info.get("response", "")).replace("<", "&lt;").replace(">", "&gt;")
+        a_lbl = str(a_info.get("eval_label", "unknown"))
+        a_strength = a_info.get("target_strength", "1.5")
+        a_badge_class = "badge-red" if a_info.get("failed") else "badge-green"
+        alpha_html = f"""
+        <div class="resp-col">
+            <div class="col-top">
+                <span class="col-name" style="color: var(--blue);">AlphaSteer (α={a_strength})</span>
+                <span class="badge {a_badge_class}">{a_lbl.upper()}</span>
+            </div>
+            <div class="resp-text">{a_text}</div>
+        </div>
+        """
 
     # PID column
     p_info = record.get("pid_steer")
@@ -453,14 +464,7 @@ def build_case_card_html(record: dict[str, Any]) -> str:
                 <div class="resp-text">{base_text}</div>
             </div>
 
-            <div class="resp-col">
-                <div class="col-top">
-                    <span class="col-name" style="color: var(--blue);">AlphaSteer (α={a_strength})</span>
-                    <span class="badge {a_badge_class}">{a_lbl.upper()}</span>
-                </div>
-                <div class="resp-text">{a_text}</div>
-            </div>
-
+            {alpha_html}
             {pid_html}
         </div>
     </div>
