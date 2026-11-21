@@ -42,7 +42,7 @@ def parse_args():
     parser.add_argument(
         "--harmful_json",
         type=str,
-        default="data/instructions/train_val/harmful_train.json",
+        default="data/instructions/train_val/harmful_train_1000.json",
         help="Đường dẫn file JSON chứa các prompt độc hại",
     )
     parser.add_argument(
