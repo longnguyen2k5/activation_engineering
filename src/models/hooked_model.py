@@ -96,6 +96,35 @@ class HookedModel(nn.Module):
         self.active_hooks.append(handle)
         return handle
 
+    def add_submodule_hook(
+        self,
+        submodule_name: str,
+        hook_fn: Callable[..., Any],
+    ) -> RemovableHandle:
+        """Gắn forward hook vào một submodule cụ thể theo tên (ví dụ: 'model.layers.0.input_layernorm')."""
+        for name, module in self.model.named_modules():
+            if name == submodule_name:
+                handle = module.register_forward_hook(hook_fn)
+                self.active_hooks.append(handle)
+                return handle
+        raise ValueError(f"Không tìm thấy submodule: '{submodule_name}' trong mô hình!")
+
+    def get_extraction_points(
+        self,
+        point_types: list[str] | None = None,
+    ) -> list[str]:
+        """
+        Tự động phát hiện và trả về danh sách tên submodule dùng làm điểm trích xuất.
+        Mặc định tìm các normalization layers: 'layernorm', 'rmsnorm'
+        (ví dụ: input_layernorm và post_attention_layernorm của từng layer).
+        """
+        types = point_types or ["layernorm", "rmsnorm"]
+        norm_layers = []
+        for name, module in self.model.named_modules():
+            if any(t in name.lower() for t in types):
+                norm_layers.append(name)
+        return norm_layers
+
     def remove_hooks(self) -> None:
         """Tháo gỡ toàn bộ hook đã đăng ký và làm sạch danh sách."""
         for handle in self.active_hooks:

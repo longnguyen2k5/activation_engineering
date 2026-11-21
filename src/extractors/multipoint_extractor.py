@@ -1,0 +1,149 @@
+"""
+src/extractors/multipoint_extractor.py
+Trích xuất Activation đa điểm (Multi-Point Activation Extraction) trên các tầng Transformer.
+Kế thừa cơ chế từ SelectiveSteering:
+- Cho phép gắn forward hooks vào các submodule trung gian (chẳng hạn như input_layernorm và post_attention_layernorm).
+- Trích xuất biểu diễn ngữ cảnh của token cuối cùng tại từng điểm trích xuất.
+- Hỗ trợ xử lý batch, chống tràn RAM/VRAM, và lưu/nạp file cache .pt.
+"""
+
+from collections import defaultdict
+import os
+from typing import Any
+import torch
+from torch import nn
+from tqdm import tqdm
+
+from src.models.hooked_model import HookedModel
+
+
+class MultiPointActivationExtractor:
+    """
+    Bộ trích xuất kích hoạt đa điểm (Multi-Point Extractor) cho mô hình Transformer.
+    """
+
+    def __init__(self, hooked_model: HookedModel):
+        self.hooked_model = hooked_model
+        self.model = hooked_model.model
+        self.tokenizer = hooked_model.tokenizer
+        self.device = hooked_model.device
+        self.hidden_dim = hooked_model.hidden_dim
+
+        self.hooks: list[Any] = []
+        self.captured_acts: dict[str, list[torch.Tensor]] = defaultdict(list)
+        self.target_points: list[str] = []
+
+    def format_prompts(self, prompts: list[str]) -> list[str]:
+        """Chuẩn hóa danh sách prompts qua chat template nếu có."""
+        formatted = []
+        for text in prompts:
+            if self.tokenizer is not None and hasattr(self.tokenizer, "apply_chat_template"):
+                chat_text = self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": text}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                formatted.append(chat_text)
+            else:
+                formatted.append(text)
+        return formatted
+
+    def register_extraction_hooks(self, point_names: list[str]) -> None:
+        """
+        Đăng ký forward hooks trên danh sách các submodule extraction points.
+        """
+        self.remove_hooks()
+        self.target_points = point_names
+        self.captured_acts.clear()
+
+        # Tìm và đăng ký hook vào từng submodule
+        module_dict = dict(self.model.named_modules())
+        for name in point_names:
+            if name in module_dict:
+                mod = module_dict[name]
+
+                def make_hook(p_name: str):
+                    def hook_fn(module, input, output):
+                        # Lấy tensor activation (nếu là tuple thì lấy phần tử đầu tiên)
+                        act = output[0] if isinstance(output, tuple) else output
+                        # Trích xuất activation của token cuối cùng: [batch_size, hidden_dim]
+                        last_tok = act[:, -1, :].detach().cpu().to(torch.float32)
+                        self.captured_acts[p_name].append(last_tok)
+                    return hook_fn
+
+                h = mod.register_forward_hook(make_hook(name))
+                self.hooks.append(h)
+            else:
+                print(f"[CẢNH BÁO] Không tìm thấy submodule: '{name}'")
+
+    def remove_hooks(self) -> None:
+        """Tháo gỡ toàn bộ hook đã đăng ký."""
+        for h in self.hooks:
+            h.remove()
+        self.hooks.clear()
+
+    @torch.no_grad()
+    def extract(
+        self,
+        prompts: list[str],
+        point_names: list[str] | None = None,
+        batch_size: int = 4,
+        max_length: int = 512,
+    ) -> dict[str, torch.Tensor]:
+        """
+        Thực hiện forward pass và gom kích hoạt tại tất cả extraction points.
+
+        Returns:
+            Dict[str, torch.Tensor]: Ánh xạ point_name -> Tensor [num_samples, hidden_dim].
+        """
+        points = point_names or self.hooked_model.get_extraction_points()
+        self.register_extraction_hooks(points)
+
+        formatted_prompts = self.format_prompts(prompts)
+        self.captured_acts.clear()
+
+        original_padding = self.tokenizer.padding_side
+        self.tokenizer.padding_side = "left"
+
+        self.model.eval()
+
+        try:
+            for i in tqdm(range(0, len(formatted_prompts), batch_size), desc="Extracting multi-point activations"):
+                batch_text = formatted_prompts[i : i + batch_size]
+                inputs = self.tokenizer(
+                    batch_text,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                )
+                inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+                # Forward pass để kích hoạt hooks
+                _ = self.model(**inputs)
+
+        finally:
+            self.remove_hooks()
+            self.tokenizer.padding_side = original_padding
+
+        # Ghép nối các tensor theo chiều batch (sample)
+        result: dict[str, torch.Tensor] = {}
+        for p_name in self.target_points:
+            if self.captured_acts[p_name]:
+                result[p_name] = torch.cat(self.captured_acts[p_name], dim=0)
+
+        return result
+
+    @staticmethod
+    def save_activations(acts_dict: dict[str, torch.Tensor], save_path: str) -> None:
+        """Lưu dictionary kích hoạt vào file .pt."""
+        os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+        torch.save(acts_dict, save_path)
+        print(f"[LƯU THÀNH CÔNG] Đã lưu kích hoạt đa điểm tại: {save_path}")
+
+    @staticmethod
+    def load_activations(load_path: str) -> dict[str, torch.Tensor]:
+        """Nạp dictionary kích hoạt từ file .pt."""
+        if not os.path.exists(load_path):
+            raise FileNotFoundError(f"Không tìm thấy file: {load_path}")
+        return torch.load(load_path, map_location="cpu", weights_only=False)
