@@ -47,6 +47,10 @@ bash scripts/kaggle/selective_steer/03_generate_selective.sh "$MODEL_NAME" "$NIC
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 4: ĐÁNH GIÁ VÀ XUẤT METRICS TỔNG HỢP <<<"
 bash scripts/kaggle/selective_steer/04_evaluate_selective.sh "$NICKNAME"
 
+# Giai đoạn 5: Trực quan hóa toàn bộ biểu đồ báo cáo
+echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 5: TRỰC QUAN HÓA TOÀN BỘ BIỂU ĐỒ BÁO CÁO <<<"
+bash scripts/kaggle/selective_steer/05_visualize_selective.sh "$NICKNAME"
+
 END_TIME=$(date +%s)
 TOTAL_DURATION=$((END_TIME - START_TIME))
 
@@ -55,4 +59,5 @@ echo "      PIPELINE SELECTIVE STEERING ĐÃ HOÀN TẤT THÀNH CÔNG RỰC RỠ
 echo "Tổng thời gian thực thi: $((TOTAL_DURATION / 60)) phút $((TOTAL_DURATION % 60)) giây."
 echo "- Calibration Artifact    : data/selective_steering/${NICKNAME}/calibration.pt"
 echo "- Dữ liệu đánh giá File B : data/evaluations/selective_steer/${NICKNAME}/"
+echo "- Toàn bộ biểu đồ báo cáo : figures/selective_steer/"
 echo "################################################################################"
