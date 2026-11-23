@@ -150,7 +150,7 @@ def main():
     # 2. Khởi tạo mô hình và bộ trích xuất kích hoạt
     print(f"[2/5] Đang khởi tạo mô hình {args.model_name}...")
     hooked_model = HookedModel(
-        model_name_or_path=args.model_name,
+        model_name=args.model_name,
         device=args.device,
         dtype=args.dtype,
     )

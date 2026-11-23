@@ -142,7 +142,7 @@ def main():
     # 5. Khởi tạo mô hình
     print(f"[INFO] Đang nạp mô hình {args.model_name}...")
     hooked_model = HookedModel(
-        model_name_or_path=args.model_name,
+        model_name=args.model_name,
         device=args.device,
         dtype=args.dtype,
     )

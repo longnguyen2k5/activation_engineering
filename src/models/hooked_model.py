@@ -10,13 +10,16 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 class HookedModel(nn.Module):
     def __init__(
         self,
-        model_name: str,
+        model_name: str | None = None,
         device: str = "cuda",
         dtype: str = "float16",
         cache_dir: str | None = None,
+        model_name_or_path: str | None = None,
     ) -> None:
         super().__init__()
-        self.model_name = model_name
+        self.model_name = model_name or model_name_or_path
+        if not self.model_name:
+            raise ValueError("Cần cung cấp model_name hoặc model_name_or_path")
 
         # Hỗ trợ device="auto" (multi-GPU như 2x T4 trên Kaggle)
         if device == "auto" and torch.cuda.is_available():
