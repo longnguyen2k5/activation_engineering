@@ -110,7 +110,7 @@ def compute_pid_vectors_causal(
     kd: float = PID_KD_DEFAULT,
     target_layers: list[int] | None = None,
     batch_size: int = 8,
-    max_prompt_length: int = 512,
+    max_prompt_length: int | None = None,
     device: str = "cuda",
 ) -> dict[str, torch.Tensor]:
     """
@@ -191,19 +191,37 @@ def compute_pid_vectors_causal(
 
         handle = target_module.register_forward_hook(capture_hook)
 
-        # Forward benign prompts qua mô hình theo batch
+        # Forward benign prompts qua mô hình theo batch (KHÔNG truncation)
         with torch.no_grad():
             for i in range(0, len(benign_prompts), batch_size):
                 batch_prompts = benign_prompts[i : i + batch_size]
-                inputs = hooked_model.tokenizer(
-                    batch_prompts,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=max_prompt_length,
-                )
-                inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
-                hooked_model.model(**inputs)
+                prev_len = len(captured_acts)
+                try:
+                    inputs = hooked_model.tokenizer(
+                        batch_prompts,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=False,
+                    )
+                    inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
+                    hooked_model.model(**inputs)
+                except torch.cuda.OutOfMemoryError:
+                    captured_acts = captured_acts[:prev_len]
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                    for single_prompt in batch_prompts:
+                        single_inputs = hooked_model.tokenizer(
+                            [single_prompt],
+                            return_tensors="pt",
+                            padding=True,
+                            truncation=False,
+                        )
+                        single_inputs = {k: v.to(hooked_model.device) for k, v in single_inputs.items()}
+                        hooked_model.model(**single_inputs)
+                        del single_inputs
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
 
         handle.remove()
 

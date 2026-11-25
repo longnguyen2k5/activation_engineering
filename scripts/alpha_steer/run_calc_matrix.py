@@ -62,8 +62,8 @@ def parse_args():
     parser.add_argument(
         "--lambda_reg",
         type=float,
-        default=1e-3,
-        help="Hệ số điều chuẩn (regularization) cho hồi quy Ridge",
+        default=10.0,
+        help="Hệ số điều chuẩn (regularization) cho hồi quy Ridge (mặc định: 10.0 chuẩn AlphaSteer)",
     )
     parser.add_argument(
         "--device",

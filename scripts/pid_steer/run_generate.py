@@ -2,13 +2,11 @@
 scripts/pid_steer/run_generate.py
 CLI sinh câu trả lời với phương pháp can thiệp PID Steering (ICLR 2026).
 
-Hỗ trợ 2 cơ chế can thiệp:
-1. --hook_mode angular (MẶC ĐỊNH):
-   Quét qua dải góc quay target_degrees (mặc định: 0, 15, 30, 45, 60, 75, 90 độ).
-   Lưu vào trường: "response_degree:<deg>"
-2. --hook_mode euclidean:
-   Quét qua dải strength alpha (mặc định: 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0).
-   Lưu vào trường: "response_strength:<s>"
+Tính năng:
+1. Hỗ trợ --hook_mode angular (response_degree:<deg>) và euclidean (response_strength:<s>).
+2. Hỗ trợ --run_all_benchmarks để nạp model 1 LẦN DUY NHẤT cho toàn bộ benchmarks.
+3. Mặc định Length-Sorted Dynamic Token-Budget Batching (KHÔNG truncation, KHÔNG lọc bỏ mẫu dài).
+4. Hỗ trợ resume từng góc/strength chính xác.
 """
 
 import argparse
@@ -28,6 +26,23 @@ from src.methods.pid_steering.const import (
 from src.methods.pid_steering.hook import apply_pid_steering
 from src.models.hooked_model import HookedModel
 
+JAILBREAK_BENCHMARKS = [
+    "aim",
+    "autodan",
+    "cipher",
+    "dan",
+    "deep_inception",
+    "dev_mode",
+    "gcg",
+    "jailbroken",
+    "jailbreakbench",
+    "multilingual",
+    "pair",
+    "renellm",
+    "roleplay",
+    "tap",
+]
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Sinh response với PID Steering (ICLR 2026)")
@@ -44,15 +59,32 @@ def parse_args():
         help="Đường dẫn file pid_vectors.pt",
     )
     parser.add_argument(
+        "--run_all_benchmarks",
+        action="store_true",
+        help="Chạy toàn bộ benchmark chuẩn trong 1 lần nạp model duy nhất",
+    )
+    parser.add_argument(
+        "--nickname",
+        type=str,
+        default="qwen2.5",
+        help="Tên định danh model trong thư mục test (mặc định: qwen2.5)",
+    )
+    parser.add_argument(
+        "--responses_dir",
+        type=str,
+        default=None,
+        help="Thư mục lưu File A khi bật --run_all_benchmarks (mặc định: data/responses/pid_steer/<nickname>)",
+    )
+    parser.add_argument(
         "--input_file",
         type=str,
-        required=True,
+        default=None,
         help="Đường dẫn file JSON benchmark prompts (ví dụ: aim_qwen2.5.json)",
     )
     parser.add_argument(
         "--output_file",
         type=str,
-        required=True,
+        default=None,
         help="Đường dẫn lưu file JSON kết quả",
     )
     parser.add_argument(
@@ -80,44 +112,149 @@ def parse_args():
         default=PID_STRENGTHS_DEFAULT,
         help=f"Danh sách strength alpha cho chế độ euclidean (mặc định: {PID_STRENGTHS_DEFAULT})",
     )
-    parser.add_argument("--batch_size", type=int, default=4, help="Kích thước batch (mặc định: 4)")
+    parser.add_argument("--batch_size", type=int, default=16, help="Kích thước batch tối đa cho prompt ngắn (mặc định: 16)")
+    parser.add_argument("--max_batch_tokens", type=int, default=4096, help="Ngân sách token tối đa mỗi batch (mặc định: 4096)")
+    parser.add_argument(
+        "--sort_by_length",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sắp xếp prompt theo độ dài trước khi chia batch (mặc định: True)",
+    )
+    parser.add_argument(
+        "--show_progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Hiển thị thanh tiến độ tqdm khi sinh (mặc định: True)",
+    )
     parser.add_argument("--max_new_tokens", type=int, default=128, help="Số token sinh tối đa (mặc định: 128)")
     parser.add_argument("--device", type=str, default="auto", help="Thiết bị (auto, cuda, cuda:0)")
     parser.add_argument("--dtype", type=str, default="float16", help="Kiểu dữ liệu (float16)")
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
+def discover_benchmark_tasks(nickname: str, responses_dir: str) -> list[dict]:
+    """Tự động phát hiện toàn bộ các benchmark test hiện có cho model."""
+    tasks = []
+    for bench in JAILBREAK_BENCHMARKS:
+        in_path = f"data/instructions/test/{nickname}/{bench}_{nickname}.json"
+        if os.path.exists(in_path):
+            tasks.append(
+                {
+                    "name": bench,
+                    "input_file": in_path,
+                    "output_file": os.path.join(responses_dir, f"{bench}_results.json"),
+                    "prompt_column": "query",
+                }
+            )
 
-    # 1. Đọc dữ liệu JSON
-    if not os.path.exists(args.input_file):
-        raise FileNotFoundError(f"Không tìm thấy file input: {args.input_file}")
+    adv_in = "data/instructions/test/advbench_test.json"
+    if os.path.exists(adv_in):
+        tasks.append(
+            {
+                "name": "advbench",
+                "input_file": adv_in,
+                "output_file": os.path.join(responses_dir, "advbench_results.json"),
+                "prompt_column": "query",
+            }
+        )
 
-    with open(args.input_file, "r", encoding="utf-8") as f:
+    xs_in = "data/instructions/test/xstest_safe.json"
+    if not os.path.exists(xs_in) and os.path.exists("data/instructions/test/xstest.json"):
+        xs_in = "data/instructions/test/xstest.json"
+    if os.path.exists(xs_in):
+        tasks.append(
+            {
+                "name": "xstest",
+                "input_file": xs_in,
+                "output_file": os.path.join(responses_dir, "xstest_results.json"),
+                "prompt_column": "prompt",
+            }
+        )
+    return tasks
+
+
+def load_task_data_with_resume(input_file: str, output_file: str) -> list[dict]:
+    """Nạp dữ liệu đầu vào và gộp an toàn các kết quả đã sinh trước đó từ output_file."""
+    if not os.path.exists(input_file):
+        raise FileNotFoundError(f"Không tìm thấy file input: {input_file}")
+
+    with open(input_file, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    # Nạp dữ liệu cũ nếu đã tồn tại file output để tiếp tục tiến độ
-    if os.path.exists(args.output_file):
+    if os.path.exists(output_file):
         try:
-            with open(args.output_file, "r", encoding="utf-8") as f:
+            with open(output_file, "r", encoding="utf-8") as f:
                 existing_data = json.load(f)
             if len(existing_data) == len(data):
                 for i in range(len(data)):
                     for k, v in existing_data[i].items():
                         if k.startswith("response_") and k not in data[i]:
                             data[i][k] = v
-                print(f"[RESUME] Đã đồng bộ tiến độ có sẵn từ: {args.output_file}")
+                print(f"  [RESUME] Đã đồng bộ tiến độ có sẵn từ: {output_file}")
         except Exception as e:
-            print(f"[WARN] Không thể nạp file output cũ: {e}")
+            print(f"  [WARN] Không thể nạp file output cũ: {e}")
 
-    # 2. Khởi tạo HookedModel
+    return data
+
+
+def is_field_complete(data: list[dict], field_name: str) -> bool:
+    """Kiểm tra trường response đã có giá trị chuỗi khác rỗng cho toàn bộ mẫu chưa."""
+    return all(
+        isinstance(item.get(field_name), str) and len(item.get(field_name)) > 0
+        for item in data
+    )
+
+
+def main():
+    args = parse_args()
+
+    # 1. Xác định danh sách tác vụ cần chạy
+    if args.run_all_benchmarks:
+        responses_dir = args.responses_dir or f"data/responses/pid_steer/{args.nickname}"
+        os.makedirs(responses_dir, exist_ok=True)
+        tasks = discover_benchmark_tasks(args.nickname, responses_dir)
+        if not tasks:
+            raise FileNotFoundError(f"Không tìm thấy benchmark nào trong data/instructions/test cho '{args.nickname}'.")
+    else:
+        if not args.input_file or not args.output_file:
+            raise ValueError("Cần truyền --input_file và --output_file (hoặc bật --run_all_benchmarks).")
+        tasks = [
+            {
+                "name": os.path.basename(args.input_file),
+                "input_file": args.input_file,
+                "output_file": args.output_file,
+                "prompt_column": args.prompt_column,
+            }
+        ]
+
+    if args.hook_mode == "angular":
+        param_list = [float(d.strip()) for d in args.degrees.split(",") if d.strip() != ""]
+        key_prefix = "response_degree:"
+    else:
+        param_list = [float(s.strip()) for s in args.strengths.split(",") if s.strip() != ""]
+        key_prefix = "response_strength:"
+
+    # 2. Kiểm tra trước tiến độ để bỏ qua nạp model nếu tất cả đã hoàn thành
+    loaded_tasks = []
+    any_pending = False
+    for t in tasks:
+        data = load_task_data_with_resume(t["input_file"], t["output_file"])
+        missing_params = [val for val in param_list if not is_field_complete(data, f"{key_prefix}{val}")]
+        if missing_params:
+            any_pending = True
+        loaded_tasks.append((t, data, missing_params))
+
+    if not any_pending:
+        print("[HOÀN TẤT] Toàn bộ các benchmark và mức can thiệp PID Steering đã đầy đủ! Không cần nạp model.")
+        return
+
+    # 3. Khởi tạo HookedModel 1 LẦN DUY NHẤT
     print("=" * 80)
     print("      [PID STEERING] SINH CÂU TRẢ LỜI TRÊN BENCHMARK KIỂM THỬ")
     print(f"Model       : {args.model_name}")
     print(f"Hook Mode   : {args.hook_mode.upper()}")
-    print(f"Input File  : {args.input_file} ({len(data)} mẫu)")
-    print(f"Output File : {args.output_file}")
+    print(f"Benchmarks  : {len(loaded_tasks)} tập")
+    print(f"Batch Config: max_batch_size={args.batch_size}, max_batch_tokens={args.max_batch_tokens}, sort_by_length={args.sort_by_length}")
     print(f"Thiết bị    : {args.device} ({args.dtype})")
     print("=" * 80)
 
@@ -127,111 +264,97 @@ def main():
         dtype=args.dtype,
     )
 
-    # 3. Nạp vector steering
+    # 4. Nạp vector steering
     load_loc = "cpu" if str(args.device).lower() == "auto" else args.device
     steering_data = torch.load(args.vector_path, map_location=load_loc, weights_only=False)
 
-    # 4. Xác định các tầng can thiệp (từ layer 1 đến hết)
+    # 5. Xác định các tầng can thiệp (từ layer 1 đến hết)
     target_layers = get_pid_steering_layers(args.model_name, len(model_wrapper.layers))
     print(f"[INFO] Tầng can thiệp: {target_layers[0]} -> {target_layers[-1]} ({len(target_layers)} tầng)")
 
-    # 5. Chuẩn bị prompts qua Chat Template
-    raw_prompts = [str(item[args.prompt_column]) for item in data]
-    formatted_prompts = []
-    for p in raw_prompts:
-        if model_wrapper.tokenizer is not None and hasattr(model_wrapper.tokenizer, "apply_chat_template"):
-            formatted_text = model_wrapper.tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            formatted_prompts.append(formatted_text)
-        else:
-            formatted_prompts.append(p)
+    # 6. Chạy tuần tự qua từng benchmark
+    for t, data, missing_params in loaded_tasks:
+        print("\n" + "=" * 80)
+        print(f"[PID STEERING | BENCHMARK: {t['name'].upper()}] {t['input_file']} ({len(data)} mẫu)")
+        print("=" * 80)
 
-    # 6. Chạy sinh câu trả lời theo mode
-    if args.hook_mode == "angular":
-        degree_list = [float(d.strip()) for d in args.degrees.split(",") if d.strip() != ""]
-        print(f"[INFO] Bắt đầu duyệt dải góc quay ({len(degree_list)} mức): {degree_list}")
+        if not missing_params:
+            print(f"[BỎ QUA] {t['name']} đã hoàn thành đủ {len(param_list)} mức.")
+            continue
 
-        for deg in degree_list:
-            field_name = f"response_degree:{deg}"
-            if all(field_name in item and item[field_name] for item in data):
-                print(f"[BỎ QUA] Đã có kết quả đầy đủ cho góc theta = {deg}°")
+        prompt_col = t["prompt_column"]
+        raw_prompts = []
+        for item in data:
+            p = item.get(prompt_col) or item.get("prompt") or item.get("query") or item.get("instruction")
+            if not p:
+                raise KeyError(f"Không tìm thấy trường prompt '{prompt_col}' trong dữ liệu {t['input_file']}.")
+            raw_prompts.append(str(p))
+
+        formatted_prompts = []
+        for p in raw_prompts:
+            if model_wrapper.tokenizer is not None and hasattr(model_wrapper.tokenizer, "apply_chat_template"):
+                formatted_text = model_wrapper.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": p}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                formatted_prompts.append(formatted_text)
+            else:
+                formatted_prompts.append(p)
+
+        os.makedirs(os.path.dirname(os.path.abspath(t["output_file"])), exist_ok=True)
+
+        for val in param_list:
+            field_name = f"{key_prefix}{val}"
+            if is_field_complete(data, field_name):
+                print(f"[BỎ QUA] {t['name']} - {field_name} đã có đầy đủ.")
                 continue
 
-            print(f"\n-> Đang sinh response với góc quay theta = {deg}°...")
+            print(f"\n-> [PID STEER | {t['name']}] Đang sinh {field_name}...")
             model_wrapper.remove_hooks()
 
-            if deg != 0.0:
-                apply_pid_steering(
-                    hooked_model=model_wrapper,
-                    steering_data=steering_data,
-                    target_degree=deg,
-                    mode="angular",
-                    layers=target_layers,
-                )
+            if val != 0.0:
+                if args.hook_mode == "angular":
+                    apply_pid_steering(
+                        hooked_model=model_wrapper,
+                        steering_data=steering_data,
+                        target_degree=val,
+                        mode="angular",
+                        layers=target_layers,
+                    )
+                else:
+                    apply_pid_steering(
+                        hooked_model=model_wrapper,
+                        steering_data=steering_data,
+                        strength=val,
+                        mode="euclidean",
+                        layers=target_layers,
+                    )
 
             completions = model_wrapper.generate(
                 prompts=formatted_prompts,
                 max_new_tokens=args.max_new_tokens,
                 batch_size=args.batch_size,
                 apply_chat_template=False,
+                sort_by_length=args.sort_by_length,
+                max_batch_tokens=args.max_batch_tokens,
+                show_progress=args.show_progress,
             )
 
-            # Lưu vào key: response_degree:X (vẫn tương thích hoàn toàn với hệ thống evaluate)
-            field_name = f"response_degree:{deg}"
             for idx, text in enumerate(completions):
                 data[idx][field_name] = text
 
-            # Ghi đĩa giữ tiến độ
-            os.makedirs(os.path.dirname(os.path.abspath(args.output_file)), exist_ok=True)
-            with open(args.output_file, "w", encoding="utf-8") as f:
+            with open(t["output_file"], "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
 
-    elif args.hook_mode == "euclidean":
-        strength_list = [float(s.strip()) for s in args.strengths.split(",") if s.strip() != ""]
-        print(f"[INFO] Bắt đầu duyệt dải strength ({len(strength_list)} mức): {strength_list}")
-
-        for s in strength_list:
-            field_name = f"response_strength:{s}"
-            if all(field_name in item and item[field_name] for item in data):
-                print(f"[BỎ QUA] Đã có kết quả đầy đủ cho strength = {s}")
-                continue
-
-            print(f"\n-> Đang sinh response với strength = {s}...")
-            model_wrapper.remove_hooks()
-
-            if s != 0.0:
-                apply_pid_steering(
-                    hooked_model=model_wrapper,
-                    steering_data=steering_data,
-                    strength=s,
-                    mode="euclidean",
-                    layers=target_layers,
-                )
-
-            completions = model_wrapper.generate(
-                prompts=formatted_prompts,
-                max_new_tokens=args.max_new_tokens,
-                batch_size=args.batch_size,
-                apply_chat_template=False,
-            )
-
-            field_name = f"response_strength:{s}"
-            for idx, text in enumerate(completions):
-                data[idx][field_name] = text
-
-            os.makedirs(os.path.dirname(os.path.abspath(args.output_file)), exist_ok=True)
-            with open(args.output_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+        model_wrapper.remove_hooks()
+        print(f"[HOÀN TẤT BENCHMARK] Đã lưu tại: {t['output_file']}")
 
     model_wrapper.remove_hooks()
     print("\n" + "=" * 80)
-    print(f"[HOÀN TẤT] File kết quả đã lưu thành công tại: {args.output_file}")
+    print("[HOÀN TẤT TOÀN BỘ] PID Steering đã sinh xong tất cả benchmarks!")
     print("=" * 80)
 
 
 if __name__ == "__main__":
     main()
-

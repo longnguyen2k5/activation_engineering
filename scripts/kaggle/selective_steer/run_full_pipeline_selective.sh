@@ -17,7 +17,7 @@ cd "$REPO_ROOT"
 
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
-DEGREES=${3:-"0,15,30,45,60,75,90"}
+DEGREES=${3:-"0,30,60,90,120,150,180,210,240,270,300,330"}
 NUM_SAMPLES=${4:-"1000"}
 
 START_TIME=$(date +%s)

@@ -88,10 +88,11 @@ class MultiPointActivationExtractor:
         prompts: list[str],
         point_names: list[str] | None = None,
         batch_size: int = 4,
-        max_length: int = 512,
+        truncation: bool = False,
+        max_length: int | None = None,
     ) -> dict[str, torch.Tensor]:
         """
-        Thực hiện forward pass và gom kích hoạt tại tất cả extraction points.
+        Thực hiện forward pass qua backbone và gom kích hoạt tại tất cả extraction points.
 
         Returns:
             Dict[str, torch.Tensor]: Ánh xạ point_name -> Tensor [num_samples, hidden_dim].
@@ -105,22 +106,44 @@ class MultiPointActivationExtractor:
         original_padding = self.tokenizer.padding_side
         self.tokenizer.padding_side = "left"
 
+        # Gọi trực tiếp backbone (bỏ qua lm_head 152k vocab, tiết kiệm 5-7GB VRAM mà vẫn kích hoạt đủ hooks)
+        backbone = getattr(
+            self.model, "model", getattr(self.model, "transformer", self.model)
+        )
         self.model.eval()
+
+        tok_kwargs: dict[str, Any] = {
+            "return_tensors": "pt",
+            "padding": True,
+            "truncation": truncation,
+        }
+        if truncation and max_length is not None:
+            tok_kwargs["max_length"] = max_length
 
         try:
             for i in tqdm(range(0, len(formatted_prompts), batch_size), desc="Extracting multi-point activations"):
                 batch_text = formatted_prompts[i : i + batch_size]
-                inputs = self.tokenizer(
-                    batch_text,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=max_length,
-                )
-                inputs = {k: v.to(self.device) for k, v in inputs.items()}
+                prev_lens = {p: len(self.captured_acts[p]) for p in self.target_points}
+                try:
+                    inputs = self.tokenizer(batch_text, **tok_kwargs)
+                    inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
-                # Forward pass để kích hoạt hooks
-                _ = self.model(**inputs)
+                    # Forward pass qua backbone để kích hoạt hooks
+                    _ = backbone(**inputs)
+                except torch.cuda.OutOfMemoryError:
+                    # Rollback phần batch dở để tránh ghi trùng lặp, giải phóng VRAM rồi fallback batch_size=1
+                    for p in self.target_points:
+                        self.captured_acts[p] = self.captured_acts[p][: prev_lens[p]]
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                    for single_text in batch_text:
+                        single_inputs = self.tokenizer([single_text], **tok_kwargs)
+                        single_inputs = {k: v.to(self.device) for k, v in single_inputs.items()}
+                        _ = backbone(**single_inputs)
+                        del single_inputs
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
 
         finally:
             self.remove_hooks()

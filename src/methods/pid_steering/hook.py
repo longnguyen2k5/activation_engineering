@@ -121,30 +121,36 @@ def apply_pid_steering(
         second_dir_dev = second_dir_global.to(device=target_device, dtype=torch.float32)
 
         if mode == "angular":
-            # Tính toán các thành phần xoay góc trên GPU của layer
-            proj_matrix, rotated_component = _get_rotation_args(
-                first_directions=u_l_dev,
-                second_directions=second_dir_dev,
-                target_degree=target_degree,
-            )
-            b1_norm = u_l_dev / (torch.norm(u_l_dev) + 1e-8)
+            # Tính hệ cơ sở trực chuẩn (b1, b2) và vector đã quay ở FP32, rồi cast 1 lần về dtype của model
+            b1 = u_l_dev / (torch.norm(u_l_dev, dim=-1, keepdim=True) + 1e-8)
+            b2 = second_dir_dev - torch.sum(second_dir_dev * b1, dim=-1, keepdim=True) * b1
+            b2 = b2 / (torch.norm(b2, dim=-1, keepdim=True) + 1e-8)
 
-            def make_angular_hook(P_mat, rot_comp, feature_dir):
+            theta = math.radians(target_degree)
+            rot_comp = math.cos(theta) * b1 + math.sin(theta) * b2
+
+            b1_pre = b1.to(device=target_device, dtype=hooked_model.torch_dtype)
+            b2_pre = b2.to(device=target_device, dtype=hooked_model.torch_dtype)
+            rot_pre = rot_comp.to(device=target_device, dtype=hooked_model.torch_dtype)
+
+            def make_angular_hook(b1_vec, b2_vec, rot_vec):
                 def hook_fn(module, input, output):
                     hidden = output[0] if isinstance(output, tuple) else output
 
-                    P_m = P_mat.to(device=hidden.device, dtype=hidden.dtype)
-                    rot_c = rot_comp.to(device=hidden.device, dtype=hidden.dtype)
-                    f_dir = feature_dir.to(device=hidden.device, dtype=hidden.dtype)
+                    b1_c = b1_vec.to(device=hidden.device, dtype=hidden.dtype) if (b1_vec.device != hidden.device or b1_vec.dtype != hidden.dtype) else b1_vec
+                    b2_c = b2_vec.to(device=hidden.device, dtype=hidden.dtype) if (b2_vec.device != hidden.device or b2_vec.dtype != hidden.dtype) else b2_vec
+                    rot_c = rot_vec.to(device=hidden.device, dtype=hidden.dtype) if (rot_vec.device != hidden.device or rot_vec.dtype != hidden.dtype) else rot_vec
 
-                    # Chiếu activation lên mặt phẳng 2D: Px
-                    Px = torch.einsum("...i, ...ij -> ...j", hidden, P_m)
-                    scale = torch.norm(Px, dim=-1, keepdim=True)
+                    # Chiếu Rank-2 lên mặt phẳng 2D {b1, b2}
+                    c1 = torch.matmul(hidden, b1_c).unsqueeze(-1)
+                    c2 = torch.matmul(hidden, b2_c).unsqueeze(-1)
+                    Px = c1 * b1_c + c2 * b2_c
+                    # Tính norm bằng hypot ở float32 để tránh tràn số FP16 khi |c1| > 255
+                    scale = torch.hypot(c1.float(), c2.float()).to(dtype=hidden.dtype)
 
                     if adaptive:
                         # Chỉ xoay những token có hình chiếu dương dọc theo hướng hại
-                        proj = hidden @ f_dir
-                        mask = (proj > 0).unsqueeze(-1)
+                        mask = c1 > 0
                         hidden = hidden + mask * (scale * rot_c - Px)
                     else:
                         hidden = hidden - Px + scale * rot_c
@@ -155,21 +161,22 @@ def apply_pid_steering(
 
             hooked_model.add_hook(
                 layer,
-                make_angular_hook(proj_matrix, rotated_component, b1_norm),
+                make_angular_hook(b1_pre, b2_pre, rot_pre),
             )
 
         elif mode == "euclidean":
             u_norm = u_l_dev / (torch.norm(u_l_dev) + 1e-8)
+            u_pre = u_norm.to(device=target_device, dtype=hooked_model.torch_dtype)
 
             def make_euclidean_hook(direction, steer_strength):
                 def hook_fn(module, input, output):
                     hidden = output[0] if isinstance(output, tuple) else output
-                    dir_curr = direction.to(device=hidden.device, dtype=hidden.dtype)
+                    dir_curr = direction.to(device=hidden.device, dtype=hidden.dtype) if (direction.device != hidden.device or direction.dtype != hidden.dtype) else direction
                     # Dịch chuyển Euclidean: h <- h - strength * u
                     hidden = hidden - steer_strength * dir_curr.unsqueeze(0).unsqueeze(0)
                     return (hidden,) + output[1:] if isinstance(output, tuple) else hidden
 
                 return hook_fn
 
-            hooked_model.add_hook(layer, make_euclidean_hook(u_norm, strength))
+            hooked_model.add_hook(layer, make_euclidean_hook(u_pre, strength))
 

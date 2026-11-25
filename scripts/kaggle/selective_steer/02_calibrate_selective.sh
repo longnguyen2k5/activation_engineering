@@ -57,7 +57,7 @@ python scripts/selective_steer/run_calibrate_selective.py \
     --harmful_json "$HARMFUL_JSON" \
     --benign_json "$BENIGN_JSON" \
     --num_samples "$NUM_SAMPLES" \
-    --batch_size 4 \
+    --batch_size 8 \
     --device "$DEVICE" \
     --dtype "float16" \
     --output_file "$OUTPUT_FILE" \

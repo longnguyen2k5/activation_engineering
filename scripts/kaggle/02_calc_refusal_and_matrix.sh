@@ -59,7 +59,7 @@ python scripts/alpha_steer/run_calc_matrix.py \
     --harmful_embeds "${HARMFUL_LIST[@]}" \
     --refusal_vector_path "$REFUSAL_VECTOR_PATH" \
     --output_file "$STEERING_MATRIX_PATH" \
-    --lambda_reg 1e-3 \
+    --lambda_reg 10.0 \
     --device "$DEVICE"
 
 echo -e "\n================================================================================"
