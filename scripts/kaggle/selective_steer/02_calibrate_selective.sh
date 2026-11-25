@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 
 MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
-NUM_SAMPLES=${3:-"1000"}
+NUM_SAMPLES=${3:-"0"}
 
 if command -v nvidia-smi &> /dev/null; then
     DEVICE="auto"

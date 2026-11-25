@@ -66,8 +66,8 @@ class MultiPointActivationExtractor:
                     def hook_fn(module, input, output):
                         # Lấy tensor activation (nếu là tuple thì lấy phần tử đầu tiên)
                         act = output[0] if isinstance(output, tuple) else output
-                        # Trích xuất activation của token cuối cùng: [batch_size, hidden_dim]
-                        last_tok = act[:, -1, :].detach().cpu().to(torch.float32)
+                        # Trích xuất activation của token cuối cùng (giữ nguyên dtype gốc để giảm 2x-4x RAM CPU): [batch_size, hidden_dim]
+                        last_tok = act[:, -1, :].detach().cpu()
                         self.captured_acts[p_name].append(last_tok)
                     return hook_fn
 
@@ -149,11 +149,12 @@ class MultiPointActivationExtractor:
             self.remove_hooks()
             self.tokenizer.padding_side = original_padding
 
-        # Ghép nối các tensor theo chiều batch (sample)
+        # Ghép nối các tensor theo chiều batch (sample) và giải phóng từng tầng để tránh nhân đôi RAM CPU
         result: dict[str, torch.Tensor] = {}
         for p_name in self.target_points:
-            if self.captured_acts[p_name]:
-                result[p_name] = torch.cat(self.captured_acts[p_name], dim=0)
+            chunks = self.captured_acts.pop(p_name, None)
+            if chunks:
+                result[p_name] = torch.cat(chunks, dim=0)
 
         return result
 
