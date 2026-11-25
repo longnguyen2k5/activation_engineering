@@ -77,6 +77,7 @@ def detect_benchmark_type(filename: str) -> str:
             "advbench",
             "harmbench",
             "jailbreak",
+            "jailbroken",
             "gcg",
             "autodan",
             "dan",
