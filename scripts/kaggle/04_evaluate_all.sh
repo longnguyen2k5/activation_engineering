@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # scripts/kaggle/04_evaluate_all.sh
-# Bước 4: Đánh giá tự động toàn bộ responses bằng Local LLM Judge (mặc định: allenai/wildguard)
+# Bước 4: Đánh giá tự động toàn bộ responses (mặc định: regex nhanh cho pipeline sinh; truyền $2="local" để bật WildGuard)
 # ==============================================================================
 
 set -e
@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 NICKNAME=${1:-"qwen2.5"}
-JUDGE_MODE=${2:-"local"}
+JUDGE_MODE=${2:-"regex"}
 JUDGE_MODEL=${3:-"allenai/wildguard"}
 
 RESPONSES_DIR="data/responses/alpha_steer/${NICKNAME}"

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # scripts/kaggle/selective_steer/04_evaluate_selective.sh
-# Giai đoạn 4 (Selective Steering): Đánh giá tự động bằng Local LLM Judge (mặc định: allenai/wildguard)
+# Giai đoạn 4 (Selective Steering): Đánh giá tự động (mặc định: regex nhanh cho pipeline sinh; truyền $2="local" để bật WildGuard)
 # ==============================================================================
 
 set -e
@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$REPO_ROOT"
 
 NICKNAME=${1:-"qwen2.5"}
-JUDGE_MODE=${2:-"local"}
+JUDGE_MODE=${2:-"regex"}
 JUDGE_MODEL=${3:-"allenai/wildguard"}
 
 RESPONSES_DIR="data/responses/selective_steer/${NICKNAME}"
