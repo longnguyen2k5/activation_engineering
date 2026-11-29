@@ -19,6 +19,7 @@ from scripts.visualize.plot_embedding_clusters import (
     compute_alphasteer_detector_scores,
     compute_benign_svd_and_kmeans,
     compute_centroid_cosine_matrix,
+    compute_gram_schmidt_decomposition,
     compute_group_silhouettes,
     run_cluster_visualization,
 )
@@ -204,6 +205,82 @@ class TestClusterAnalysis(unittest.TestCase):
         hooked.model.model.fail_first_batch = True
         out_oom = extractor.extract(prompts, batch_size=2)
         self.assertTrue(torch.allclose(out_oom, ref, atol=1e-5))
+
+    def test_gram_schmidt_bisector_decomposition(self):
+        rng = np.random.default_rng(99)
+        L, D = 3, 48
+        e0 = np.zeros(D, dtype=np.float32)
+        e0[0] = 1.0
+        e1 = np.zeros(D, dtype=np.float32)
+        e1[1] = 1.0
+        e2 = np.zeros(D, dtype=np.float32)
+        e2[2] = 1.0
+
+        # Kiểm chứng trực giao, định lý Pythagore và góc chia đôi sin(theta/2)
+        hb = 5.0 * e0 + 0.05 * rng.standard_normal((30, D)).astype(np.float32)
+        h_orth = 5.0 * e1 + 0.05 * rng.standard_normal((25, D)).astype(np.float32)
+        h_opp = 5.0 * (0.8 * e0 + 0.6 * e2) + 0.05 * rng.standard_normal((25, D)).astype(np.float32)
+
+        gs_res = compute_gram_schmidt_decomposition(
+            {
+                "benign_train": hb,
+                "advbench": h_orth,
+                "renellm": h_opp,
+            },
+            benign_ref_key="benign_train",
+        )
+        stats = gs_res["stats"]
+
+        # 1. Kiểm chứng trực giao <V_par, V_perp> == 0 và Pythagore pct_perp^2 + pct_par^2 == 100^2
+        for name, comp in gs_res["centroid_components"].items():
+            dot_val = abs(float(np.dot(comp["v_par"], comp["v_perp"])))
+            self.assertLess(dot_val, 1e-5, f"Không trực giao ở {name}: {dot_val}")
+            p_perp = stats[name]["centroid_pct_contrastive_norm"]
+            p_par = stats[name]["centroid_pct_common_norm"]
+            self.assertAlmostEqual(p_perp ** 2 + p_par ** 2, 10000.0, delta=25.0)
+
+        # 2. Nhóm chuẩn benign_train: centroid % norm = 0.0, per-sample > 0
+        self.assertAlmostEqual(stats["benign_train"]["centroid_pct_contrastive_norm"], 0.0, places=2)
+        self.assertGreater(stats["benign_train"]["sample_mean_pct_contrastive_norm"], 0.0)
+
+        # Với góc 90 độ giữa e0 và e1: sin(45 deg) * 100 ~= 70.71%
+        self.assertAlmostEqual(stats["advbench"]["centroid_pct_contrastive_norm"], 70.71, delta=1.5)
+
+        # 3. Kiểm chứng luồng --only_gram_schmidt sinh đủ fig6, fig7, fig8 và CSV
+        with tempfile.TemporaryDirectory() as tmp:
+            embeds_dir = os.path.join(tmp, "embeds")
+            fig_dir = os.path.join(tmp, "figs")
+            metrics_dir = os.path.join(tmp, "metrics")
+            os.makedirs(embeds_dir, exist_ok=True)
+
+            for name, n, shift in (
+                ("benign_train", 20, 0.0),
+                ("xstest", 15, 0.3),
+                ("advbench", 15, 2.5),
+                ("renellm", 15, 0.5),
+                ("cipher", 15, -2.5),
+            ):
+                arr = rng.standard_normal((n, L, D)).astype(np.float32) * 0.15
+                arr[:, :, 0] += 3.0
+                arr[:, :, 1] += shift
+                torch.save(torch.from_numpy(arr).to(torch.float16), os.path.join(embeds_dir, f"embeds_{name}.pt"))
+
+            out = run_cluster_visualization(
+                embeds_dir=embeds_dir,
+                layers_arg="all",
+                key_layer=1,
+                output_fig_dir=fig_dir,
+                output_metrics_dir=metrics_dir,
+                nickname="test_gs",
+                only_gram_schmidt=True,
+            )
+
+            self.assertTrue(os.path.exists(out["metrics_json"]))
+            self.assertTrue(os.path.exists(out["gram_schmidt_csv"]))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig6_gram_schmidt_contrastive_norm_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig7_gram_schmidt_layerwise_trajectory_0_2.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig8_gram_schmidt_residual_cosine_heatmap_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "gram_schmidt_contrastive_norm.png")))
 
 
 if __name__ == "__main__":

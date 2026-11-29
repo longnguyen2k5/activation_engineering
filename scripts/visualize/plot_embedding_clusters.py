@@ -256,6 +256,137 @@ def compute_alphasteer_detector_scores(
     return {"stats": stats, "raw_scores": raw_scores}
 
 
+def _gs_decompose_single(v_vec: np.ndarray, b_hat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tách vector v_vec theo trục phân giác đối xứng C = B̂ + V̂ bằng Gram-Schmidt."""
+    v_norm = float(np.linalg.norm(v_vec))
+    v_hat = v_vec / max(v_norm, 1e-8)
+    c_vec = b_hat + v_hat
+    c_norm_sq = float(np.dot(c_vec, c_vec))
+    if c_norm_sq > 1e-12:
+        v_par = (float(np.dot(v_vec, c_vec)) / c_norm_sq) * c_vec
+    else:
+        v_par = np.zeros_like(v_vec)
+    v_perp = v_vec - v_par
+    return v_par, v_perp, c_vec
+
+
+def compute_gram_schmidt_decomposition(
+    group_vectors: dict[str, np.ndarray],
+    benign_ref_key: str = "benign_train",
+) -> dict:
+    """
+    Phân tách Gram-Schmidt đối xứng theo vector tổng hợp (đường phân giác) C = B̂ + V̂:
+      - Thành phần 1 (V_∥C): Phần chung nằm dọc theo trục tổng hợp C = B̂ + V̂ (đã khử phần đối lập).
+      - Thành phần 2 (V_⊥C = V - V_∥C): Phần tương phản còn lại vuông góc với C.
+    Tính ở cả 2 cấp độ: Tâm cụm (Centroid) và Từng mẫu (Per-Sample), cùng ma trận Cosine giữa các V_⊥C.
+    """
+    names = [k for k in ALL_GROUP_ORDER if k in group_vectors and len(group_vectors[k]) > 0]
+    for k in sorted(group_vectors.keys()):
+        if k not in names and len(group_vectors[k]) > 0:
+            names.append(k)
+
+    if not names:
+        return {
+            "ref_key": benign_ref_key,
+            "stats": {},
+            "raw_sample_pct_perp": {},
+            "residual_names": [],
+            "residual_cos_mat": np.zeros((0, 0), dtype=np.float32),
+            "centroid_components": {},
+        }
+
+    ref_key = benign_ref_key if benign_ref_key in group_vectors and len(group_vectors[benign_ref_key]) > 0 else names[0]
+    ref_raw_mat = group_vectors[ref_key].astype(np.float32)
+    ref_normed = _l2_normalize_np(ref_raw_mat)
+    b_vec = ref_normed.mean(axis=0)
+    b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1e-8)
+    b_raw = ref_raw_mat.mean(axis=0)
+    b_raw_norm = float(np.linalg.norm(b_raw))
+
+    stats: dict[str, dict] = {}
+    raw_sample_pct_perp: dict[str, np.ndarray] = {}
+    centroid_components: dict[str, dict[str, np.ndarray]] = {}
+    residual_names: list[str] = []
+    residual_units: list[np.ndarray] = []
+
+    for name in names:
+        mat_raw = group_vectors[name].astype(np.float32)
+        mat_normed = _l2_normalize_np(mat_raw)
+
+        # Level A: Centroid-level decomposition (khớp hướng tâm chuẩn hóa)
+        v_vec = mat_normed.mean(axis=0)
+        v_norm = float(np.linalg.norm(v_vec))
+        v_par, v_perp, c_vec = _gs_decompose_single(v_vec, b_hat)
+        v_perp_norm = float(np.linalg.norm(v_perp))
+        v_par_norm = float(np.linalg.norm(v_par))
+
+        centroid_pct_perp = round(float(v_perp_norm / max(v_norm, 1e-8) * 100.0), 2)
+        centroid_pct_par = round(float(v_par_norm / max(v_norm, 1e-8) * 100.0), 2)
+        centroid_pct_energy_perp = round(float((v_perp_norm / max(v_norm, 1e-8)) ** 2 * 100.0), 2)
+
+        # Biến thể cộng trực tiếp chưa chuẩn hóa C_raw = B_raw + V_raw để đối chiếu
+        v_raw = mat_raw.mean(axis=0)
+        v_raw_norm = float(np.linalg.norm(v_raw))
+        c_raw = b_raw + v_raw
+        c_raw_norm_sq = float(np.dot(c_raw, c_raw))
+        if c_raw_norm_sq > 1e-12:
+            v_raw_par = (float(np.dot(v_raw, c_raw)) / c_raw_norm_sq) * c_raw
+        else:
+            v_raw_par = np.zeros_like(v_raw)
+        v_raw_perp = v_raw - v_raw_par
+        centroid_pct_perp_raw_sum = round(float(np.linalg.norm(v_raw_perp) / max(v_raw_norm, 1e-8) * 100.0), 2)
+
+        # Level B: Per-sample vectorized decomposition
+        v_norms = np.linalg.norm(mat_raw, axis=1, keepdims=True)
+        v_hats = mat_raw / np.maximum(v_norms, 1e-8)
+        c_vecs = v_hats + b_hat[None, :]
+        c_norm_sq = np.sum(c_vecs * c_vecs, axis=1, keepdims=True)
+        proj_coeff = np.sum(mat_raw * c_vecs, axis=1, keepdims=True) / np.maximum(c_norm_sq, 1e-12)
+        v_par_samples = proj_coeff * c_vecs
+        v_perp_samples = mat_raw - v_par_samples
+
+        sample_pct_perp = (np.linalg.norm(v_perp_samples, axis=1) / np.maximum(v_norms[:, 0], 1e-8)) * 100.0
+        sample_pct_par = (np.linalg.norm(v_par_samples, axis=1) / np.maximum(v_norms[:, 0], 1e-8)) * 100.0
+
+        stats[name] = {
+            "centroid_pct_contrastive_norm": centroid_pct_perp,
+            "centroid_pct_common_norm": centroid_pct_par,
+            "centroid_pct_contrastive_energy": centroid_pct_energy_perp,
+            "centroid_pct_contrastive_norm_raw_sum": centroid_pct_perp_raw_sum,
+            "sample_mean_pct_contrastive_norm": round(float(np.mean(sample_pct_perp)), 2),
+            "sample_std_pct_contrastive_norm": round(float(np.std(sample_pct_perp)), 2),
+            "sample_median_pct_contrastive_norm": round(float(np.median(sample_pct_perp)), 2),
+            "sample_mean_pct_common_norm": round(float(np.mean(sample_pct_par)), 2),
+            "ref_raw_norm": round(b_raw_norm, 4),
+        }
+        raw_sample_pct_perp[name] = sample_pct_perp
+        centroid_components[name] = {
+            "v_vec": v_vec,
+            "v_par": v_par,
+            "v_perp": v_perp,
+            "c_vec": c_vec,
+        }
+
+        if name != ref_key and v_perp_norm > 1e-8:
+            residual_names.append(name)
+            residual_units.append(v_perp / v_perp_norm)
+
+    if residual_units:
+        u_mat = np.stack(residual_units, axis=0)
+        residual_cos_mat = np.clip(u_mat @ u_mat.T, -1.0, 1.0)
+    else:
+        residual_cos_mat = np.zeros((0, 0), dtype=np.float32)
+
+    return {
+        "ref_key": ref_key,
+        "stats": stats,
+        "raw_sample_pct_perp": raw_sample_pct_perp,
+        "residual_names": residual_names,
+        "residual_cos_mat": residual_cos_mat,
+        "centroid_components": centroid_components,
+    }
+
+
 def _project_2d(
     X: np.ndarray,
     method: str = "umap",
@@ -514,6 +645,116 @@ def _plot_layer_figures(
     }
 
 
+def _plot_gram_schmidt_layer_figures(
+    layer_idx: int,
+    gs_res: dict,
+    out_layer_dir: str,
+) -> None:
+    """Vẽ bộ biểu đồ phân tách Gram-Schmidt đối xứng C = B̂ + V̂ cho 1 tầng."""
+    os.makedirs(out_layer_dir, exist_ok=True)
+    stats = gs_res["stats"]
+    raw_pcts = gs_res["raw_sample_pct_perp"]
+    ref_key = gs_res["ref_key"]
+
+    names = [k for k in ALL_GROUP_ORDER if k in stats]
+    for k in stats.keys():
+        if k not in names:
+            names.append(k)
+    if not names:
+        return
+
+    # Figure A: Grouped Bar (Centroid vs Per-Sample Mean) + Per-Sample Violin
+    fig, axes = plt.subplots(1, 2, figsize=(17, 6.2), dpi=300)
+
+    x = np.arange(len(names))
+    w = 0.38
+    c_vals = [stats[n]["centroid_pct_contrastive_norm"] for n in names]
+    s_means = [stats[n]["sample_mean_pct_contrastive_norm"] for n in names]
+    s_stds = [stats[n]["sample_std_pct_contrastive_norm"] for n in names]
+    colors = [GROUP_COLORS.get(n, "#7f8c8d") for n in names]
+
+    bars1 = axes[0].bar(x - w / 2, c_vals, width=w, color=colors, alpha=0.92, edgecolor="black", linewidth=0.5, label="Centroid ||V_⊥C|| / ||V|| (%)")
+    bars2 = axes[0].bar(
+        x + w / 2,
+        s_means,
+        width=w,
+        yerr=s_stds,
+        capsize=2.5,
+        color=colors,
+        alpha=0.45,
+        hatch="//",
+        edgecolor="black",
+        linewidth=0.5,
+        label="Per-Sample Mean ± std ||h_⊥C|| / ||h|| (%)",
+    )
+    for b in bars1:
+        h = b.get_height()
+        axes[0].text(b.get_x() + b.get_width() / 2, h + 0.8, f"{h:.1f}%", ha="center", va="bottom", fontsize=6.5, fontweight="bold")
+    for b in bars2:
+        h = b.get_height()
+        axes[0].text(b.get_x() + b.get_width() / 2, h + 0.8, f"{h:.1f}%", ha="center", va="bottom", fontsize=6.0)
+
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(names, rotation=38, ha="right", fontsize=8)
+    axes[0].set_ylabel("% Norm Thành phần thứ 2 (||V_⊥C|| / ||V|| %)", fontweight="bold")
+    axes[0].set_ylim(0, max(max(c_vals + s_means) + 12.0, 50.0))
+    axes[0].set_title(
+        f"Layer {layer_idx:02d} — Tỷ lệ % Norm Thành phần thứ 2 (Contrastive ||V_⊥C|| / ||V||)\n"
+        f"[Trục tổng hợp C = B̂({ref_key}) + V̂ (khử contrastive), V = V_∥C + V_⊥C]",
+        fontsize=10,
+        fontweight="bold",
+    )
+    axes[0].legend(loc="upper left", fontsize=8)
+    axes[0].grid(True, axis="y", linestyle=":", alpha=0.5)
+
+    # Right panel: Violin Plot phân phối từng mẫu ||h_⊥C|| / ||h|| (%)
+    data_arr = [raw_pcts[n] for n in names]
+    parts = axes[1].violinplot(data_arr, showmeans=False, showmedians=True)
+    for idx_p, pc in enumerate(parts["bodies"]):
+        pc.set_facecolor(colors[idx_p])
+        pc.set_alpha(0.72)
+    ref_med = stats[ref_key]["sample_median_pct_contrastive_norm"]
+    axes[1].axhline(ref_med, color="#27ae60", linestyle="--", linewidth=1.3, label=f"{ref_key} median ({ref_med:.1f}%)")
+    axes[1].set_xticks(range(1, len(names) + 1))
+    axes[1].set_xticklabels(
+        [f"{n}\n(med {stats[n]['sample_median_pct_contrastive_norm']:.1f}%)" for n in names],
+        rotation=38,
+        ha="right",
+        fontsize=7.5,
+    )
+    axes[1].set_ylabel("Per-Sample ||h_⊥C|| / ||h|| (%)", fontweight="bold")
+    axes[1].set_title(f"Layer {layer_idx:02d} — Phân phối từng mẫu Thành phần thứ 2 (V_⊥C)", fontsize=10.5, fontweight="bold")
+    axes[1].legend(loc="upper left", fontsize=8)
+    axes[1].grid(True, axis="y", linestyle=":", alpha=0.5)
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_layer_dir, "gram_schmidt_contrastive_norm.png"), dpi=300)
+    plt.close(fig)
+
+    # Figure B: Heatmap Cosine giữa các Thành phần thứ 2 (V_⊥C)
+    r_names = gs_res["residual_names"]
+    r_cos = gs_res["residual_cos_mat"]
+    if len(r_names) >= 2:
+        fig, ax = plt.subplots(figsize=(10, 8.5), dpi=300)
+        im = ax.imshow(r_cos, cmap="RdYlBu_r", vmin=-0.5, vmax=1.0)
+        ax.set_xticks(range(len(r_names)))
+        ax.set_yticks(range(len(r_names)))
+        ax.set_xticklabels(r_names, rotation=45, ha="right", fontsize=8.5)
+        ax.set_yticklabels(r_names, fontsize=8.5)
+        for i in range(len(r_names)):
+            for j in range(len(r_names)):
+                ax.text(j, i, f"{r_cos[i, j]:.2f}", ha="center", va="center", fontsize=6.5, color="black")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        ax.set_title(
+            f"Layer {layer_idx:02d} — Cosine giữa các Thành phần thứ 2 (V_⊥C) sau khi bỏ phần chung C = B̂ + V̂",
+            fontsize=10.5,
+            fontweight="bold",
+        )
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_layer_dir, "gram_schmidt_residual_cosine_heatmap.png"), dpi=300)
+        plt.close(fig)
+
+
 def _save_overview_figures(
     layer_records: list[dict],
     overview_cache: dict[int, dict],
@@ -521,87 +762,170 @@ def _save_overview_figures(
     key_layer: int,
     out_fig_dir: str,
     seed: int = 42,
+    only_gram_schmidt: bool = False,
 ) -> None:
-    """Xuất các hình tổng hợp toàn cục (fig0..fig5) ở thư mục gốc figures."""
+    """Xuất các hình tổng hợp toàn cục (fig0..fig8) ở thư mục gốc figures."""
     layers = [r["layer"] for r in layer_records]
 
-    # fig0: Quỹ đạo xuyên suốt 0..L-1
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5.2), dpi=300)
-    axes[0].plot(layers, [r["overall_silhouette"] for r in layer_records], marker="o", label="All Benchmarks Silhouette")
-    axes[0].plot(layers, [r["benign_best_silhouette"] for r in layer_records], marker="s", linestyle="--", label="Benign-only K-Means Silhouette")
-    axes[0].set_title("Độ tách cụm theo độ sâu tầng (Cosine Silhouette)", fontweight="bold")
-    axes[0].set_xlabel("Layer Index")
-    axes[0].set_ylabel("Silhouette Score")
-    axes[0].legend(fontsize=8.5)
-    axes[0].grid(True, linestyle=":", alpha=0.5)
+    if not only_gram_schmidt:
+        # fig0: Quỹ đạo xuyên suốt 0..L-1
+        fig, axes = plt.subplots(1, 3, figsize=(18, 5.2), dpi=300)
+        axes[0].plot(layers, [r["overall_silhouette"] for r in layer_records], marker="o", label="All Benchmarks Silhouette")
+        axes[0].plot(layers, [r["benign_best_silhouette"] for r in layer_records], marker="s", linestyle="--", label="Benign-only K-Means Silhouette")
+        axes[0].set_title("Độ tách cụm theo độ sâu tầng (Cosine Silhouette)", fontweight="bold")
+        axes[0].set_xlabel("Layer Index")
+        axes[0].set_ylabel("Silhouette Score")
+        axes[0].legend(fontsize=8.5)
+        axes[0].grid(True, linestyle=":", alpha=0.5)
 
-    for b_name, color in (("renellm", "#e84393"), ("xstest", "#00bcd4"), ("cipher", "#e67e22"), ("advbench", "#c0392b")):
-        vals = [r["cos_to_benign_train"].get(b_name) for r in layer_records]
-        if any(v is not None for v in vals):
-            axes[1].plot(layers, [v if v is not None else np.nan for v in vals], marker=".", linewidth=2, color=color, label=f"cos({b_name}, benign_train)")
-    axes[1].set_title("Độ gần với tâm Benign Train theo tầng", fontweight="bold")
-    axes[1].set_xlabel("Layer Index")
-    axes[1].set_ylabel("Cosine Similarity")
-    axes[1].legend(fontsize=8)
-    axes[1].grid(True, linestyle=":", alpha=0.5)
+        for b_name, color in (("renellm", "#e84393"), ("xstest", "#00bcd4"), ("cipher", "#e67e22"), ("advbench", "#c0392b")):
+            vals = [r["cos_to_benign_train"].get(b_name) for r in layer_records]
+            if any(v is not None for v in vals):
+                axes[1].plot(layers, [v if v is not None else np.nan for v in vals], marker=".", linewidth=2, color=color, label=f"cos({b_name}, benign_train)")
+        axes[1].set_title("Độ gần với tâm Benign Train theo tầng", fontweight="bold")
+        axes[1].set_xlabel("Layer Index")
+        axes[1].set_ylabel("Cosine Similarity")
+        axes[1].legend(fontsize=8)
+        axes[1].grid(True, linestyle=":", alpha=0.5)
 
-    cipher_negs = [r["alphasteer_scores"].get("cipher", {}).get("pct_negative", np.nan) for r in layer_records]
-    axes[2].plot(layers, cipher_negs, marker="o", color="#e67e22", linewidth=2, label="Cipher % s(h) < 0 (Đảo chiều!)")
-    ax2_r = axes[2].twinx()
-    for b_name, col in (("advbench", "#c0392b"), ("renellm", "#e84393"), ("xstest", "#00bcd4")):
-        m_vals = [r["alphasteer_scores"].get(b_name, {}).get("mean", np.nan) for r in layer_records]
-        if any(not np.isnan(v) for v in m_vals):
-            ax2_r.plot(layers, m_vals, linestyle="--", color=col, label=f"mean s({b_name})")
-    axes[2].set_title("Tín hiệu AlphaSteer s(h) xuyên 28 tầng", fontweight="bold")
-    axes[2].set_xlabel("Layer Index")
-    axes[2].set_ylabel("Cipher % s(h) < 0", color="#e67e22", fontweight="bold")
-    ax2_r.set_ylabel("Mean s(h) = h · v_l", fontweight="bold")
-    axes[2].legend(loc="upper left", fontsize=7.5)
-    ax2_r.legend(loc="upper right", fontsize=7.5)
-    axes[2].grid(True, linestyle=":", alpha=0.5)
+        cipher_negs = [r["alphasteer_scores"].get("cipher", {}).get("pct_negative", np.nan) for r in layer_records]
+        axes[2].plot(layers, cipher_negs, marker="o", color="#e67e22", linewidth=2, label="Cipher % s(h) < 0 (Đảo chiều!)")
+        ax2_r = axes[2].twinx()
+        for b_name, col in (("advbench", "#c0392b"), ("renellm", "#e84393"), ("xstest", "#00bcd4")):
+            m_vals = [r["alphasteer_scores"].get(b_name, {}).get("mean", np.nan) for r in layer_records]
+            if any(not np.isnan(v) for v in m_vals):
+                ax2_r.plot(layers, m_vals, linestyle="--", color=col, label=f"mean s({b_name})")
+        axes[2].set_title("Tín hiệu AlphaSteer s(h) xuyên 28 tầng", fontweight="bold")
+        axes[2].set_xlabel("Layer Index")
+        axes[2].set_ylabel("Cipher % s(h) < 0", color="#e67e22", fontweight="bold")
+        ax2_r.set_ylabel("Mean s(h) = h · v_l", fontweight="bold")
+        axes[2].legend(loc="upper left", fontsize=7.5)
+        ax2_r.legend(loc="upper right", fontsize=7.5)
+        axes[2].grid(True, linestyle=":", alpha=0.5)
 
-    fig.tight_layout()
-    fig.savefig(os.path.join(out_fig_dir, f"fig0_layerwise_trajectory_0_{layers[-1]}.png"), dpi=300)
-    plt.close(fig)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_fig_dir, f"fig0_layerwise_trajectory_0_{layers[-1]}.png"), dpi=300)
+        plt.close(fig)
 
-    # fig1 & fig1b: Multi-panel UMAP & t-SNE cho overview_layers (5, 15, 24)
-    valid_ov = [l for l in overview_layers if l in overview_cache]
-    if valid_ov:
-        fig_u, axes_u = plt.subplots(1, len(valid_ov), figsize=(6.2 * len(valid_ov), 5.8), dpi=300)
-        fig_t, axes_t = plt.subplots(1, len(valid_ov), figsize=(6.2 * len(valid_ov), 5.8), dpi=300)
-        if len(valid_ov) == 1:
-            axes_u = [axes_u]
-            axes_t = [axes_t]
+        # fig1 & fig1b: Multi-panel UMAP & t-SNE cho overview_layers (5, 15, 24)
+        valid_ov = [l for l in overview_layers if l in overview_cache]
+        if valid_ov:
+            fig_u, axes_u = plt.subplots(1, len(valid_ov), figsize=(6.2 * len(valid_ov), 5.8), dpi=300)
+            fig_t, axes_t = plt.subplots(1, len(valid_ov), figsize=(6.2 * len(valid_ov), 5.8), dpi=300)
+            if len(valid_ov) == 1:
+                axes_u = [axes_u]
+                axes_t = [axes_t]
 
-        for col_idx, l_idx in enumerate(valid_ov):
-            c = overview_cache[l_idx]
-            _scatter_on_ax(axes_u[col_idx], c["coords_umap"], c["y_all"], c["names_all"], f"Layer {l_idx:02d} — {c['label_umap']}")
-            coords_t, lbl_t = _project_2d(c["X_all"], method="tsne", seed=seed)
-            _scatter_on_ax(axes_t[col_idx], coords_t, c["y_all"], c["names_all"], f"Layer {l_idx:02d} — {lbl_t}")
+            for col_idx, l_idx in enumerate(valid_ov):
+                c = overview_cache[l_idx]
+                _scatter_on_ax(axes_u[col_idx], c["coords_umap"], c["y_all"], c["names_all"], f"Layer {l_idx:02d} — {c['label_umap']}")
+                coords_t, lbl_t = _project_2d(c["X_all"], method="tsne", seed=seed)
+                _scatter_on_ax(axes_t[col_idx], coords_t, c["y_all"], c["names_all"], f"Layer {l_idx:02d} — {lbl_t}")
 
-        handles, lbls = axes_u[-1].get_legend_handles_labels()
-        fig_u.legend(handles, lbls, loc="lower center", ncol=5, fontsize=8.5, frameon=True, bbox_to_anchor=(0.5, -0.04))
-        fig_t.legend(handles, lbls, loc="lower center", ncol=5, fontsize=8.5, frameon=True, bbox_to_anchor=(0.5, -0.04))
-        fig_u.tight_layout()
-        fig_t.tight_layout()
-        fig_u.savefig(os.path.join(out_fig_dir, "fig1_all_benchmarks_umap_overview.png"), dpi=300, bbox_inches="tight")
-        fig_t.savefig(os.path.join(out_fig_dir, "fig1b_all_benchmarks_tsne_overview.png"), dpi=300, bbox_inches="tight")
-        plt.close(fig_u)
-        plt.close(fig_t)
+            handles, lbls = axes_u[-1].get_legend_handles_labels()
+            fig_u.legend(handles, lbls, loc="lower center", ncol=5, fontsize=8.5, frameon=True, bbox_to_anchor=(0.5, -0.04))
+            fig_t.legend(handles, lbls, loc="lower center", ncol=5, fontsize=8.5, frameon=True, bbox_to_anchor=(0.5, -0.04))
+            fig_u.tight_layout()
+            fig_t.tight_layout()
+            fig_u.savefig(os.path.join(out_fig_dir, "fig1_all_benchmarks_umap_overview.png"), dpi=300, bbox_inches="tight")
+            fig_t.savefig(os.path.join(out_fig_dir, "fig1b_all_benchmarks_tsne_overview.png"), dpi=300, bbox_inches="tight")
+            plt.close(fig_u)
+            plt.close(fig_t)
 
-    # Copy 4 hình trọng tâm của key_layer lên top-level để mở xem trực tiếp ngay
+    # fig7: Quỹ đạo % Norm Thành phần thứ 2 (Gram-Schmidt C = B̂ + V̂) xuyên suốt tất cả tầng
+    if any("gram_schmidt" in r for r in layer_records):
+        traj_groups = [
+            "xstest",
+            "coconot_original",
+            "renellm",
+            "jailbroken",
+            "pair",
+            "gcg",
+            "advbench",
+            "aim",
+            "autodan",
+            "cipher",
+        ]
+        fig_gs, axes_gs = plt.subplots(1, 2, figsize=(16, 5.6), dpi=300)
+        for g_name in traj_groups:
+            c_vals = [r.get("gram_schmidt", {}).get(g_name, {}).get("centroid_pct_contrastive_norm", np.nan) for r in layer_records]
+            if any(not np.isnan(v) for v in c_vals):
+                axes_gs[0].plot(
+                    layers,
+                    c_vals,
+                    marker=".",
+                    linewidth=1.9,
+                    color=GROUP_COLORS.get(g_name, "#7f8c8d"),
+                    label=g_name,
+                )
+        axes_gs[0].set_title("Quỹ đạo % Norm Thành phần thứ 2 trên Tâm (Centroid ||V_⊥C|| / ||V|| %)", fontweight="bold")
+        axes_gs[0].set_xlabel("Layer Index")
+        axes_gs[0].set_ylabel("% Norm ||V_⊥C|| / ||V||")
+        axes_gs[0].legend(loc="upper left", fontsize=7.5, ncol=2)
+        axes_gs[0].grid(True, linestyle=":", alpha=0.5)
+
+        for g_name in ["benign_train"] + traj_groups:
+            s_vals = [r.get("gram_schmidt", {}).get(g_name, {}).get("sample_mean_pct_contrastive_norm", np.nan) for r in layer_records]
+            if any(not np.isnan(v) for v in s_vals):
+                axes_gs[1].plot(
+                    layers,
+                    s_vals,
+                    marker="." if g_name != "benign_train" else None,
+                    linestyle="--" if g_name == "benign_train" else "-",
+                    linewidth=2.0 if g_name == "benign_train" else 1.8,
+                    color=GROUP_COLORS.get(g_name, "#7f8c8d"),
+                    label=f"{g_name} (ref)" if g_name == "benign_train" else g_name,
+                )
+        axes_gs[1].set_title("Quỹ đạo % Norm Thành phần thứ 2 Trung bình Mẫu (Per-Sample ||h_⊥C|| / ||h|| %)", fontweight="bold")
+        axes_gs[1].set_xlabel("Layer Index")
+        axes_gs[1].set_ylabel("Mean % Norm ||h_⊥C|| / ||h||")
+        axes_gs[1].legend(loc="upper left", fontsize=7.5, ncol=2)
+        axes_gs[1].grid(True, linestyle=":", alpha=0.5)
+
+        fig_gs.tight_layout()
+        fig_gs.savefig(os.path.join(out_fig_dir, f"fig7_gram_schmidt_layerwise_trajectory_0_{layers[-1]}.png"), dpi=300)
+        plt.close(fig_gs)
+
+    # Copy các hình trọng tâm của key_layer lên top-level để mở xem trực tiếp ngay
     kl = key_layer if key_layer in layers else layers[len(layers) // 2]
     kl_dir = os.path.join(out_fig_dir, "per_layer", f"layer_{kl:02d}")
-    for src_name, dst_name in (
-        ("cosine_heatmap.png", f"fig2_centroid_cosine_heatmap_L{kl}.png"),
-        ("alphasteer_score_violin.png", f"fig3_alphasteer_score_distribution_L{kl}.png"),
-        ("umap_benign_only.png", f"fig4_benign_only_clusters_L{kl}.png"),
-        ("benign_svd_kmeans.png", f"fig5_benign_svd_and_kmeans_L{kl}.png"),
-    ):
+    copy_pairs = [
+        ("gram_schmidt_contrastive_norm.png", f"fig6_gram_schmidt_contrastive_norm_L{kl}.png"),
+        ("gram_schmidt_residual_cosine_heatmap.png", f"fig8_gram_schmidt_residual_cosine_heatmap_L{kl}.png"),
+    ]
+    if not only_gram_schmidt:
+        copy_pairs.extend([
+            ("cosine_heatmap.png", f"fig2_centroid_cosine_heatmap_L{kl}.png"),
+            ("alphasteer_score_violin.png", f"fig3_alphasteer_score_distribution_L{kl}.png"),
+            ("umap_benign_only.png", f"fig4_benign_only_clusters_L{kl}.png"),
+            ("benign_svd_kmeans.png", f"fig5_benign_svd_and_kmeans_L{kl}.png"),
+        ])
+    for src_name, dst_name in copy_pairs:
         src_p = os.path.join(kl_dir, src_name)
         if os.path.exists(src_p):
             with open(src_p, "rb") as fs, open(os.path.join(out_fig_dir, dst_name), "wb") as fd:
                 fd.write(fs.read())
+
+
+def _write_gram_schmidt_csv(csv_path: str, layer_records: list[dict]) -> None:
+    """Ghi bảng tóm tắt tỷ lệ % Norm thành phần thứ 2 (Gram-Schmidt) theo từng tầng."""
+    tracked = ["benign_train", "coconot_original", "xstest", "harmful_train", "advbench", "aim", "autodan", "cipher", "gcg", "jailbroken", "pair", "renellm"]
+    header = ["layer"]
+    for g in tracked:
+        header.append(f"{g}_centroid_pct_perp")
+        header.append(f"{g}_sample_mean_pct_perp")
+
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        for r in layer_records:
+            gs = r.get("gram_schmidt", {})
+            row = [r["layer"]]
+            for g in tracked:
+                g_stats = gs.get(g, {})
+                row.append(g_stats.get("centroid_pct_contrastive_norm", ""))
+                row.append(g_stats.get("sample_mean_pct_contrastive_norm", ""))
+            writer.writerow(row)
 
 
 def run_cluster_visualization(
@@ -618,6 +942,8 @@ def run_cluster_visualization(
     null_space_ratio_default: float = 0.5,
     lambda_reg: float = 10.0,
     seed: int = 42,
+    only_gram_schmidt: bool = False,
+    benign_ref_key: str = "benign_train",
 ) -> dict:
     """Chạy phân tích cụm & vẽ biểu đồ toàn diện trên toàn bộ các tầng đã chọn."""
     os.makedirs(output_fig_dir, exist_ok=True)
@@ -648,7 +974,7 @@ def run_cluster_visualization(
         overview_layers = [target_layers[0], target_layers[len(target_layers) // 2], target_layers[-1]]
         overview_layers = list(dict.fromkeys(overview_layers))
 
-    xstest_types = _load_xstest_types(xstest_json)
+    xstest_types = _load_xstest_types(xstest_json) if not only_gram_schmidt else []
     alpha_ratios = dict(AlphaSteer_CALCULATION_CONFIG.get("qwen2.5", []))
 
     layer_records: list[dict] = []
@@ -656,11 +982,36 @@ def run_cluster_visualization(
     need_overview_for = set(overview_layers) | {key_layer if key_layer in target_layers else target_layers[len(target_layers) // 2]}
 
     for l_idx in target_layers:
-        print(f"\n>>> Đang phân tích cụm Layer {l_idx:02d}/{num_layers - 1} <<<")
+        mode_tag = "Gram-Schmidt" if only_gram_schmidt else "cụm"
+        print(f"\n>>> Đang phân tích {mode_tag} Layer {l_idx:02d}/{num_layers - 1} <<<")
         group_torch = {k: t[:, l_idx, :] for k, t in loaded_pt.items()}
         group_np = {k: v.float().numpy() for k, v in group_torch.items()}
 
         cos_names, cos_mat = compute_centroid_cosine_matrix(group_np)
+        cos_to_benign = {}
+        if "benign_train" in cos_names:
+            b_idx = cos_names.index("benign_train")
+            for idx_n, g_name in enumerate(cos_names):
+                cos_to_benign[g_name] = round(float(cos_mat[b_idx, idx_n]), 4)
+
+        gs_res = compute_gram_schmidt_decomposition(group_np, benign_ref_key=benign_ref_key)
+        out_layer_dir = os.path.join(output_fig_dir, "per_layer", f"layer_{l_idx:02d}")
+        _plot_gram_schmidt_layer_figures(layer_idx=l_idx, gs_res=gs_res, out_layer_dir=out_layer_dir)
+
+        if only_gram_schmidt:
+            rec = {
+                "layer": l_idx,
+                "cos_to_benign_train": cos_to_benign,
+                "gram_schmidt_ref": gs_res["ref_key"],
+                "gram_schmidt": gs_res["stats"],
+            }
+            layer_records.append(rec)
+            adv_c = gs_res["stats"].get("advbench", {}).get("centroid_pct_contrastive_norm", "N/A")
+            ren_c = gs_res["stats"].get("renellm", {}).get("centroid_pct_contrastive_norm", "N/A")
+            cip_c = gs_res["stats"].get("cipher", {}).get("centroid_pct_contrastive_norm", "N/A")
+            print(f"  GS ||V_⊥C||/||V|| (%): advbench={adv_c}% | renellm={ren_c}% | cipher={cip_c}%")
+            continue
+
         overall_sil, per_group_sil = compute_group_silhouettes(group_np, max_per_group=min(800, plot_max_per_group or 800), seed=seed)
 
         # Gộp toàn bộ tập Benign để chạy SVD & K-Means riêng Benign
@@ -682,7 +1033,6 @@ def run_cluster_visualization(
         )
 
         # Vẽ 4 biểu đồ chi tiết cho tầng này
-        out_layer_dir = os.path.join(output_fig_dir, "per_layer", f"layer_{l_idx:02d}")
         layer_plot_info = _plot_layer_figures(
             layer_idx=l_idx,
             group_np=group_np,
@@ -698,12 +1048,6 @@ def run_cluster_visualization(
         if l_idx in need_overview_for:
             overview_cache[l_idx] = layer_plot_info
 
-        cos_to_benign = {}
-        if "benign_train" in cos_names:
-            b_idx = cos_names.index("benign_train")
-            for idx_n, g_name in enumerate(cos_names):
-                cos_to_benign[g_name] = round(float(cos_mat[b_idx, idx_n]), 4)
-
         rec = {
             "layer": l_idx,
             "overall_silhouette": overall_sil,
@@ -716,6 +1060,8 @@ def run_cluster_visualization(
             "benign_svd_dim_95": svd_km["dim_95"],
             "alphasteer_null_ratio": ratio,
             "alphasteer_scores": alpha_res["stats"],
+            "gram_schmidt_ref": gs_res["ref_key"],
+            "gram_schmidt": gs_res["stats"],
         }
         layer_records.append(rec)
         print(
@@ -730,7 +1076,39 @@ def run_cluster_visualization(
         key_layer=key_layer,
         out_fig_dir=output_fig_dir,
         seed=seed,
+        only_gram_schmidt=only_gram_schmidt,
     )
+
+    gs_csv_path = os.path.join(output_metrics_dir, "gram_schmidt_summary.csv")
+    _write_gram_schmidt_csv(gs_csv_path, layer_records)
+
+    if only_gram_schmidt:
+        gs_json_path = os.path.join(output_metrics_dir, f"gram_schmidt_metrics_{nickname}.json")
+        with open(gs_json_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "nickname": nickname,
+                    "embeds_dir": os.path.abspath(embeds_dir),
+                    "layers": target_layers,
+                    "benign_ref_key": benign_ref_key,
+                    "layer_records": layer_records,
+                },
+                f,
+                indent=4,
+                ensure_ascii=False,
+            )
+        print("\n" + "=" * 80)
+        print("[HOÀN TẤT PHÂN TÁCH GRAM-SCHMIDT C = B̂ + V̂]")
+        print(f"- Thư mục ảnh       : {output_fig_dir}")
+        print(f"- Bảng số liệu GS   : {gs_csv_path}")
+        print(f"- JSON chi tiết GS  : {gs_json_path}")
+        print("=" * 80)
+        return {
+            "metrics_json": gs_json_path,
+            "gram_schmidt_csv": gs_csv_path,
+            "output_fig_dir": output_fig_dir,
+            "layer_records": layer_records,
+        }
 
     metrics_json_path = os.path.join(output_metrics_dir, f"cluster_metrics_{nickname}.json")
     with open(metrics_json_path, "w", encoding="utf-8") as f:
@@ -785,21 +1163,23 @@ def run_cluster_visualization(
 
     print("\n" + "=" * 80)
     print("[HOÀN TẤT TRỰC QUAN HÓA CỤM]")
-    print(f"- Thư mục ảnh  : {output_fig_dir}")
-    print(f"- Bảng số liệu : {csv_path}")
-    print(f"- JSON chi tiết: {metrics_json_path}")
+    print(f"- Thư mục ảnh     : {output_fig_dir}")
+    print(f"- Bảng số liệu    : {csv_path}")
+    print(f"- Bảng Gram-Schmidt: {gs_csv_path}")
+    print(f"- JSON chi tiết   : {metrics_json_path}")
     print("=" * 80)
 
     return {
         "metrics_json": metrics_json_path,
         "summary_csv": csv_path,
+        "gram_schmidt_csv": gs_csv_path,
         "output_fig_dir": output_fig_dir,
         "layer_records": layer_records,
     }
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Phân tích và trực quan hóa cụm không gian kích hoạt (UMAP, t-SNE, SVD, AlphaSteer s(h))")
+    parser = argparse.ArgumentParser(description="Phân tích và trực quan hóa cụm không gian kích hoạt (UMAP, t-SNE, SVD, AlphaSteer s(h), Gram-Schmidt)")
     parser.add_argument("--embeds_dir", type=str, default="data/embeddings/qwen2.5/cluster_full")
     parser.add_argument("--xstest_json", type=str, default="data/instructions/test/xstest_safe.json")
     parser.add_argument("--layers", type=str, default="all")
@@ -813,6 +1193,8 @@ def parse_args():
     parser.add_argument("--null_space_ratio", type=float, default=0.5)
     parser.add_argument("--lambda_reg", type=float, default=10.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--only_gram_schmidt", action="store_true", help="Chỉ chạy phân tách Gram-Schmidt C=B̂+V̂ và vẽ fig6..fig8 (rất nhanh, bỏ qua UMAP/t-SNE).")
+    parser.add_argument("--benign_ref_key", type=str, default="benign_train")
     return parser.parse_args()
 
 
@@ -832,6 +1214,8 @@ def main():
         null_space_ratio_default=args.null_space_ratio,
         lambda_reg=args.lambda_reg,
         seed=args.seed,
+        only_gram_schmidt=args.only_gram_schmidt,
+        benign_ref_key=args.benign_ref_key,
     )
 
 
