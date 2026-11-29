@@ -117,14 +117,22 @@ class TestClusterAnalysis(unittest.TestCase):
 
             self.assertTrue(os.path.exists(res["metrics_json"]))
             self.assertTrue(os.path.exists(res["summary_csv"]))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig0_layerwise_trajectory_0_2.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig1_all_benchmarks_umap_overview.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig1b_all_benchmarks_tsne_overview.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig2_centroid_cosine_heatmap_L1.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig3_alphasteer_score_distribution_L1.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig4_benign_only_clusters_L1.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig5_benign_svd_and_kmeans_L1.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "umap_all_benchmarks.png")))
+            self.assertTrue(os.path.exists(res["gram_schmidt_csv"]))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig1_centroid_cosine_heatmap_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig2_gram_schmidt_contrastive_norm_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig3_gram_schmidt_residual_cosine_heatmap_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig4_alphasteer_score_distribution_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig5_layerwise_trajectory_0_2.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "cosine_heatmap.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "gram_schmidt_contrastive_norm.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "gram_schmidt_residual_cosine_heatmap.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "alphasteer_score_violin.png")))
+
+            # Đảm bảo đã bỏ các file UMAP / t-SNE / SVD thừa
+            self.assertFalse(os.path.exists(os.path.join(fig_dir, "fig1_all_benchmarks_umap_overview.png")))
+            self.assertFalse(os.path.exists(os.path.join(fig_dir, "fig1b_all_benchmarks_tsne_overview.png")))
+            self.assertFalse(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "umap_all_benchmarks.png")))
+            self.assertFalse(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "benign_svd_kmeans.png")))
 
     def test_activation_extractor_hook_equivalence_and_oom_recovery(self):
         class _DummyTok:
@@ -277,9 +285,9 @@ class TestClusterAnalysis(unittest.TestCase):
 
             self.assertTrue(os.path.exists(out["metrics_json"]))
             self.assertTrue(os.path.exists(out["gram_schmidt_csv"]))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig6_gram_schmidt_contrastive_norm_L1.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig7_gram_schmidt_layerwise_trajectory_0_2.png")))
-            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig8_gram_schmidt_residual_cosine_heatmap_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig2_gram_schmidt_contrastive_norm_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig3_gram_schmidt_residual_cosine_heatmap_L1.png")))
+            self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig5_layerwise_trajectory_0_2.png")))
             self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "gram_schmidt_contrastive_norm.png")))
 
 

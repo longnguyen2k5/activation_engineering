@@ -2,7 +2,8 @@
 # ==============================================================================
 # scripts/kaggle/run_cluster_analysis.sh
 # 1-Click trên Kaggle: Trích xuất full 28 tầng trên full 100% dataset từ repo
-# (KHÔNG truncation) và vẽ đầy đủ bộ biểu đồ UMAP, t-SNE, Cosine Heatmap, SVD, K-Means.
+# (KHÔNG truncation) và vẽ bộ biểu đồ hình học trọng tâm:
+#   Cosine Heatmap, Gram-Schmidt (C = B_hat + V_hat), AlphaSteer s(h), Quỹ đạo 28 tầng.
 # ==============================================================================
 
 set -e
@@ -33,8 +34,6 @@ echo "Figures      : ${FIG_DIR}"
 echo "Metrics      : ${METRICS_DIR}"
 echo "================================================================================"
 
-pip install -q umap-learn
-
 echo -e "\n>>> BƯỚC 1: TRÍCH XUẤT FULL-LAYER EMBEDDINGS TỪ DATA TRONG REPO <<<"
 python scripts/analysis/extract_cluster_embeddings.py \
     --model_name "$MODEL_NAME" \
@@ -46,15 +45,11 @@ python scripts/analysis/extract_cluster_embeddings.py \
     --device "auto" \
     --dtype "float16"
 
-echo -e "\n>>> BƯỚC 2: PHÂN TÍCH CỤM & VẼ BIỂU ĐỒ TOÀN BỘ ${LAYERS} TẦNG <<<"
+echo -e "\n>>> BƯỚC 2: PHÂN TÍCH HÌNH HỌC (COSINE + GRAM-SCHMIDT + ALPHASTEER) TOÀN BỘ ${LAYERS} TẦNG <<<"
 python scripts/visualize/plot_embedding_clusters.py \
     --embeds_dir "$EMBEDS_DIR" \
-    --xstest_json "data/instructions/test/xstest_safe.json" \
     --layers "$LAYERS" \
-    --overview_layers "5,15,24" \
     --key_layer 15 \
-    --plot_max_per_group 1000 \
-    --metric_max_benign 4000 \
     --output_fig_dir "$FIG_DIR" \
     --output_metrics_dir "$METRICS_DIR" \
     --nickname "$NICKNAME" \
