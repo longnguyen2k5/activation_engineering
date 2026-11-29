@@ -14,6 +14,7 @@ import torch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from src.extractors.activation_extractor import ActivationExtractor
 from scripts.visualize.plot_embedding_clusters import (
     compute_alphasteer_detector_scores,
     compute_benign_svd_and_kmeans,
@@ -123,6 +124,86 @@ class TestClusterAnalysis(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig4_benign_only_clusters_L1.png")))
             self.assertTrue(os.path.exists(os.path.join(fig_dir, "fig5_benign_svd_and_kmeans_L1.png")))
             self.assertTrue(os.path.exists(os.path.join(fig_dir, "per_layer", "layer_02", "umap_all_benchmarks.png")))
+
+    def test_activation_extractor_hook_equivalence_and_oom_recovery(self):
+        class _DummyTok:
+            def __init__(self):
+                self.padding_side = "left"
+
+            def __call__(self, texts, return_tensors="pt", padding=True, truncation=False):
+                max_l = max(len(t) for t in texts)
+                ids = torch.zeros((len(texts), max_l), dtype=torch.long)
+                for idx, t in enumerate(texts):
+                    vals = torch.tensor([(ord(c) % 31) + 1 for c in t], dtype=torch.long)
+                    ids[idx, max_l - len(t) :] = vals
+
+                class _Batch(dict):
+                    def to(self, dev):
+                        return self
+
+                return _Batch({"input_ids": ids})
+
+        class _DummyBackbone(torch.nn.Module):
+            def __init__(self, num_layers=3, dim=16):
+                super().__init__()
+                self.emb = torch.nn.Embedding(40, dim)
+                self.layers = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(num_layers)])
+                self.norm = torch.nn.LayerNorm(dim)
+                self.fail_first_batch = False
+                self.use_cache_flags = []
+
+            def forward(self, input_ids, use_cache=True, output_hidden_states=False):
+                self.use_cache_flags.append(use_cache)
+                if self.fail_first_batch and input_ids.shape[0] > 1:
+                    self.fail_first_batch = False
+                    raise torch.cuda.OutOfMemoryError("Simulated OOM")
+                h = self.emb(input_ids)
+                states = [h]
+                for layer in self.layers:
+                    h = layer(h)
+                    states.append(h)
+                h_normed = self.norm(h)
+                states[-1] = h_normed
+                if output_hidden_states:
+                    return type("Out", (), {"hidden_states": tuple(states)})()
+                return type("Out", (), {"last_hidden_state": h_normed})()
+
+        class _DummyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = _DummyBackbone()
+
+        class _DummyHooked:
+            def __init__(self):
+                self.model = _DummyModel()
+                self.tokenizer = _DummyTok()
+                self.device = torch.device("cpu")
+                self.layers = self.model.model.layers
+                self.hidden_dim = 16
+
+        torch.manual_seed(0)
+        hooked = _DummyHooked()
+        extractor = ActivationExtractor(hooked)
+        prompts = ["very long outlier prompt text", "hi", "medium length prompt", "a"]
+
+        # Tham chiếu với output_hidden_states=True theo đúng thứ tự ban đầu
+        inputs = hooked.tokenizer(prompts)
+        with torch.no_grad():
+            ref = torch.stack(
+                [hs[:, -1, :] for hs in hooked.model.model(inputs["input_ids"], output_hidden_states=True).hidden_states[1:]],
+                dim=1,
+            )
+        hooked.model.model.use_cache_flags.clear()
+
+        out = extractor.extract(prompts, batch_size=2)
+        self.assertEqual(out.shape, (4, 3, 16))
+        self.assertTrue(all(f is False for f in hooked.model.model.use_cache_flags))
+        self.assertTrue(torch.allclose(out, ref, atol=1e-5))
+
+        # Kiểm tra OOM recovery: batch đầu ném OOM -> rollback sạch & fallback batch_size=1 vẫn khớp 100%
+        hooked.model.model.fail_first_batch = True
+        out_oom = extractor.extract(prompts, batch_size=2)
+        self.assertTrue(torch.allclose(out_oom, ref, atol=1e-5))
 
 
 if __name__ == "__main__":
