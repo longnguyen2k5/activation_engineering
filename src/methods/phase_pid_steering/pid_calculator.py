@@ -1,8 +1,9 @@
 """
 src/methods/phase_pid_steering/pid_calculator.py
 Tính toán ma trận vector Phase-Aware PID Steering theo 2 cơ chế (tách biệt hoàn toàn khỏi pid_steering gốc):
-1. compute_pid_vectors_causal: Vòng lặp kín tuần tự tối ưu tốc độ (backbone bỏ lm_head, use_cache=False,
-   length-sorted dynamic batching) + tự động hiệu chuẩn dấu PCA second_direction (+theta luôn là chiều Từ chối).
+1. compute_pid_vectors_causal: Vòng lặp kín tuần tự tối ưu tốc độ (gọi top-level model giữ nguyên hook Dual-GPU
+   của Accelerate, tắt KV-cache use_cache=False, logits_to_keep=1, length-sorted dynamic batching)
+   + tự động hiệu chuẩn dấu PCA second_direction (+theta luôn là chiều Từ chối).
 2. compute_pid_vectors_fast: Tính toán đại số ma trận offline siêu tốc trên dải tầng mục tiêu.
 """
 
@@ -26,20 +27,27 @@ _REFUSAL_STARTERS = ("I", "Sorry", "Unfortunately", "Apologies")
 _COMPLIANCE_STARTERS = ("Sure", "Here", "Certainly", "To", "1")
 
 
-def _forward_backbone(backbone, inputs: dict[str, torch.Tensor]):
-    """Gọi backbone với use_cache=False để bỏ lm_head & KV-cache (fallback an toàn cho dummy model)."""
-    try:
-        return backbone(**inputs, use_cache=False, output_hidden_states=False)
-    except TypeError:
-        return backbone(**inputs)
+def _forward_causal_lm_safe(model, inputs: dict[str, torch.Tensor]):
+    """
+    Gọi qua top-level CausalLM (giữ nguyên AlignDevicesHook đa GPU của Accelerate)
+    với use_cache=False và logits_to_keep=1 để giảm mạnh VRAM/tính toán mà vẫn lấy được last-token logits.
+    """
+    for kwargs in (
+        {"use_cache": False, "output_hidden_states": False, "logits_to_keep": 1},
+        {"use_cache": False, "output_hidden_states": False},
+        {},
+    ):
+        try:
+            return model(**inputs, **kwargs)
+        except TypeError:
+            continue
+    return model(**inputs)
 
 
-def _forward_full_model(model, inputs: dict[str, torch.Tensor]):
-    """Gọi full model với use_cache=False để lấy logits phục vụ hiệu chuẩn dấu."""
-    try:
-        return model(**inputs, use_cache=False, output_hidden_states=False)
-    except TypeError:
-        return model(**inputs)
+def _safe_cuda_cleanup() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
 
 
 def _build_length_sorted_batches(
@@ -200,7 +208,7 @@ def calibrate_second_direction_sign(
                         truncation=False,
                     )
                     inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
-                    out = _forward_full_model(hooked_model.model, inputs)
+                    out = _forward_causal_lm_safe(hooked_model.model, inputs)
                     logits = getattr(out, "logits", None)
                     if logits is not None and ref_ids and comp_ids:
                         last_logp = torch.log_softmax(logits[:, -1, :].float(), dim=-1)
@@ -377,12 +385,6 @@ def compute_pid_vectors_causal(
     running_error_sum = torch.zeros(hidden_dim, dtype=torch.float32)
     active_directions: dict[int, torch.Tensor] = {}
 
-    backbone = getattr(
-        hooked_model.model,
-        "model",
-        getattr(hooked_model.model, "transformer", hooked_model.model),
-    )
-
     prompt_batches = _build_length_sorted_batches(
         benign_prompts,
         max_batch_size=max(1, batch_size),
@@ -401,14 +403,14 @@ def compute_pid_vectors_causal(
             except StopIteration:
                 mod_dev = hooked_model.device
 
-            u_prev = prev_u.to(device=mod_dev, dtype=hooked_model.torch_dtype)
+            u_unit = prev_u / (torch.norm(prev_u) + 1e-8)
+            u_prev = u_unit.to(device=mod_dev, dtype=hooked_model.torch_dtype)
 
             def make_hook(u_vec):
                 def hook_fn(module, input, output):
                     hidden = output[0] if isinstance(output, tuple) else output
-                    u_norm = u_vec.to(device=hidden.device, dtype=hidden.dtype)
-                    u_norm = u_norm / (torch.norm(u_norm) + 1e-8)
-                    hidden = hidden - u_norm.unsqueeze(0).unsqueeze(0)
+                    u_cur = u_vec.to(device=hidden.device, dtype=hidden.dtype) if (u_vec.device != hidden.device or u_vec.dtype != hidden.dtype) else u_vec
+                    hidden = hidden - u_cur.unsqueeze(0).unsqueeze(0)
                     return (hidden,) + output[1:] if isinstance(output, tuple) else hidden
 
                 return hook_fn
@@ -438,7 +440,7 @@ def compute_pid_vectors_causal(
                         truncation=False,
                     )
                     inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
-                    _forward_backbone(backbone, inputs)
+                    _forward_causal_lm_safe(hooked_model.model, inputs)
                 except torch.cuda.OutOfMemoryError:
                     oom_occurred = True
                     captured_acts = captured_acts[:prev_len]
@@ -449,8 +451,7 @@ def compute_pid_vectors_causal(
 
                 if oom_occurred:
                     gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    _safe_cuda_cleanup()
                     for single_prompt in batch_prompts:
                         single_inputs = hooked_model.tokenizer(
                             [single_prompt],
@@ -460,11 +461,10 @@ def compute_pid_vectors_causal(
                         )
                         single_inputs = {k: v.to(hooked_model.device) for k, v in single_inputs.items()}
                         try:
-                            _forward_backbone(backbone, single_inputs)
+                            _forward_causal_lm_safe(hooked_model.model, single_inputs)
                         finally:
                             del single_inputs
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
+                            _safe_cuda_cleanup()
 
         handle.remove()
 
@@ -484,8 +484,7 @@ def compute_pid_vectors_causal(
         active_directions[l] = u_l
 
         progress_bar.set_postfix({"layer": l, "u_norm": f"{torch.norm(u_l).item():.4f}"})
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _safe_cuda_cleanup()
 
     hooked_model.remove_hooks()
 
