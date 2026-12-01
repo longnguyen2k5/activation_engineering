@@ -17,6 +17,7 @@ from src.methods.phase_pid_steering.const import (
     parse_phase_pid_layers,
 )
 from src.methods.phase_pid_steering.pid_calculator import (
+    calibrate_second_direction_sign,
     compute_pca_second_basis,
     compute_pid_vectors_causal,
     compute_pid_vectors_fast,
@@ -35,6 +36,7 @@ __all__ = [
     "PHASE_PID_STEERING_LAYERS",
     "get_phase_pid_steering_layers",
     "parse_phase_pid_layers",
+    "calibrate_second_direction_sign",
     "compute_pca_second_basis",
     "compute_pid_vectors_causal",
     "compute_pid_vectors_fast",

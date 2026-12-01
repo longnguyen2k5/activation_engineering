@@ -38,9 +38,9 @@ chmod +x scripts/kaggle/*.sh 2>/dev/null || true
 chmod +x scripts/kaggle/phase_pid_steer/*.sh 2>/dev/null || true
 chmod +x scripts/visualize/*.sh 2>/dev/null || true
 
-# Giai đoạn 1: Embeddings (tự động bỏ qua nếu đã đủ file)
-echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 1: TRÍCH XUẤT EMBEDDINGS <<<"
-bash scripts/kaggle/01_extract_embeddings.sh "$MODEL_NAME" "$NICKNAME"
+# Giai đoạn 1: Embeddings tối giản cho Phase-PID (~1.5 phút, tự động bỏ qua nếu đã có)
+echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 1: TRÍCH XUẤT EMBEDDINGS PHASE-PID <<<"
+bash scripts/kaggle/phase_pid_steer/01_extract_phase_pid_embeddings.sh "$MODEL_NAME" "$NICKNAME" "$LOOP_MODE"
 
 # Giai đoạn 2: Tính toán vector Phase-Aware PID Steering (mặc định L1..L22)
 echo -e "\n\n>>> BẮT ĐẦU GIAI ĐOẠN 2: TÍNH VECTOR CAN THIỆP PHASE-AWARE PID (${LAYERS}) <<<"

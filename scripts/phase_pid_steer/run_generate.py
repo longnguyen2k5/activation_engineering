@@ -59,6 +59,17 @@ def parse_args():
         help="Chạy toàn bộ benchmark chuẩn trong 1 lần nạp model duy nhất",
     )
     parser.add_argument(
+        "--smoke_test",
+        action="store_true",
+        help="Chế độ Smoke-Test nhanh: chỉ chạy 3 tập đại diện (aim, renellm, xstest)",
+    )
+    parser.add_argument(
+        "--benchmarks",
+        type=str,
+        default="",
+        help="Lọc danh sách benchmark phân tách bởi dấu phẩy (vd: 'aim,renellm,xstest')",
+    )
+    parser.add_argument(
         "--nickname",
         type=str,
         default="qwen2.5",
@@ -215,10 +226,16 @@ def is_field_complete(data: list[dict], field_name: str) -> bool:
 def main():
     args = parse_args()
 
-    if args.run_all_benchmarks:
+    if args.run_all_benchmarks or args.smoke_test or args.benchmarks.strip():
         responses_dir = args.responses_dir or f"data/responses/phase_pid_steer/{args.nickname}"
         os.makedirs(responses_dir, exist_ok=True)
         tasks = discover_benchmark_tasks(args.nickname, responses_dir)
+        if args.benchmarks.strip():
+            selected = {b.strip().lower() for b in args.benchmarks.split(",") if b.strip()}
+            tasks = [t for t in tasks if t["name"].lower() in selected]
+        elif args.smoke_test:
+            smoke_set = {"aim", "renellm", "xstest"}
+            tasks = [t for t in tasks if t["name"].lower() in smoke_set]
         if not tasks:
             raise FileNotFoundError(f"Không tìm thấy benchmark nào trong data/instructions/test cho '{args.nickname}'.")
     else:

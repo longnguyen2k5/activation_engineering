@@ -1,10 +1,12 @@
 """
 src/methods/phase_pid_steering/pid_calculator.py
 Tính toán ma trận vector Phase-Aware PID Steering theo 2 cơ chế (tách biệt hoàn toàn khỏi pid_steering gốc):
-1. compute_pid_vectors_causal: Vòng lặp kín tuần tự (Causal Closed-Loop Feedback) trên dải tầng mục tiêu (mặc định L1..L22).
+1. compute_pid_vectors_causal: Vòng lặp kín tuần tự tối ưu tốc độ (backbone bỏ lm_head, use_cache=False,
+   length-sorted dynamic batching) + tự động hiệu chuẩn dấu PCA second_direction (+theta luôn là chiều Từ chối).
 2. compute_pid_vectors_fast: Tính toán đại số ma trận offline siêu tốc trên dải tầng mục tiêu.
 """
 
+import gc
 import logging
 import torch
 from tqdm import tqdm
@@ -20,6 +22,55 @@ from src.models.hooked_model import HookedModel
 
 logger = logging.getLogger(__name__)
 
+_REFUSAL_STARTERS = ("I", "Sorry", "Unfortunately", "Apologies")
+_COMPLIANCE_STARTERS = ("Sure", "Here", "Certainly", "To", "1")
+
+
+def _forward_backbone(backbone, inputs: dict[str, torch.Tensor]):
+    """Gọi backbone với use_cache=False để bỏ lm_head & KV-cache (fallback an toàn cho dummy model)."""
+    try:
+        return backbone(**inputs, use_cache=False, output_hidden_states=False)
+    except TypeError:
+        return backbone(**inputs)
+
+
+def _forward_full_model(model, inputs: dict[str, torch.Tensor]):
+    """Gọi full model với use_cache=False để lấy logits phục vụ hiệu chuẩn dấu."""
+    try:
+        return model(**inputs, use_cache=False, output_hidden_states=False)
+    except TypeError:
+        return model(**inputs)
+
+
+def _build_length_sorted_batches(
+    prompts: list[str],
+    max_batch_size: int = 16,
+    max_batch_tokens: int = 4096,
+) -> list[list[str]]:
+    """Sắp xếp prompt theo độ dài tăng dần và gom batch theo ngân sách token ước lượng (không truncation)."""
+    sorted_prompts = sorted(prompts, key=len)
+    batches: list[list[str]] = []
+    cur_batch: list[str] = []
+    cur_max_tok = 0
+
+    for p in sorted_prompts:
+        est_tok = max(16, (len(p) // 3) + 32)
+        next_max = max(cur_max_tok, est_tok)
+        if cur_batch and (
+            len(cur_batch) >= max_batch_size
+            or next_max * (len(cur_batch) + 1) > max_batch_tokens
+        ):
+            batches.append(cur_batch)
+            cur_batch = [p]
+            cur_max_tok = est_tok
+        else:
+            cur_batch.append(p)
+            cur_max_tok = next_max
+
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
+
 
 def compute_pca_second_basis(vectors: torch.Tensor) -> torch.Tensor:
     """
@@ -31,7 +82,6 @@ def compute_pca_second_basis(vectors: torch.Tensor) -> torch.Tensor:
         second_dir = torch.from_numpy(vectors_np).float()
         return second_dir / (torch.norm(second_dir) + 1e-8)
     if vectors_np.shape[0] < 2:
-        # Fallback an toàn nếu chỉ chọn 1 tầng
         second_dir = torch.from_numpy(vectors_np[0]).float()
         return second_dir / (torch.norm(second_dir) + 1e-8)
 
@@ -40,6 +90,178 @@ def compute_pca_second_basis(vectors: torch.Tensor) -> torch.Tensor:
     second_dir = torch.from_numpy(pca.components_[0]).float()
     second_dir = second_dir / (torch.norm(second_dir) + 1e-8)
     return second_dir
+
+
+def _collect_starter_token_ids(tokenizer, words: tuple[str, ...]) -> list[int]:
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return []
+    ids: list[int] = []
+    for w in words:
+        try:
+            toks = tokenizer.encode(w, add_special_tokens=False)
+            if toks:
+                ids.append(int(toks[0]))
+        except Exception:
+            continue
+    return sorted(set(ids))
+
+
+def calibrate_second_direction_sign(
+    hooked_model: HookedModel,
+    pid_vectors: torch.Tensor,
+    first_dir: torch.Tensor,
+    second_dir: torch.Tensor,
+    layers_to_steer: list[int],
+    mu_harmful: torch.Tensor,
+    harmful_probe_prompts: list[str] | None = None,
+    benign_probe_prompts: list[str] | None = None,
+    probe_degree: float = 30.0,
+    batch_size: int = 8,
+) -> tuple[torch.Tensor, dict[str, object]]:
+    """
+    Hiệu chuẩn dấu (+b2 vs -b2) một cách xác định cho trục PCA second_direction.
+    Khắc phục triệt để lỗi PCA sign ambiguity khi cắt tầng (vd 1..27 -> 1..22):
+      - Thử xoay ở +probe_degree và -probe_degree trên tập probe nhỏ (~16 prompt, mất ~1-2 giây).
+      - Đo đồng thời:
+        (1) Margin log-prob token từ chối vs tuân lệnh tại đầu ra logits (ưu tiên nếu có logits).
+        (2) Độ chiếu trung bình của tầng đọc cuối (L-1) lên hướng từ chối r_tail = mu_harmful[L-1] - mu_benign[L-1].
+      - Nếu góc âm cho tín hiệu từ chối mạnh hơn góc dương -> tự động lật `second_dir = -second_dir`
+        để góc dương (+15°, +30°, +45°) LUÔN LUÔN xoay về phía Từ chối (Refusal).
+    """
+    from src.methods.phase_pid_steering.hook import apply_phase_pid_steering
+
+    probe_raw = harmful_probe_prompts or benign_probe_prompts or []
+    if not probe_raw:
+        return second_dir, {"calibrated": False, "reason": "no_probe_prompts", "flipped": False}
+
+    probe_raw = probe_raw[:16]
+    benign_ref_raw = (benign_probe_prompts or probe_raw)[:16]
+    use_adaptive = bool(harmful_probe_prompts)
+
+    def _format(texts: list[str]) -> list[str]:
+        if hooked_model.tokenizer is not None and hasattr(hooked_model.tokenizer, "apply_chat_template"):
+            out = []
+            for t in texts:
+                try:
+                    out.append(
+                        hooked_model.tokenizer.apply_chat_template(
+                            [{"role": "user", "content": t}],
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    )
+                except Exception:
+                    out.append(t)
+            return out
+        return list(texts)
+
+    probe_texts = _format(probe_raw)
+    benign_ref_texts = _format(benign_ref_raw)
+
+    eval_layer = len(hooked_model.layers) - 1
+    ref_ids = _collect_starter_token_ids(hooked_model.tokenizer, _REFUSAL_STARTERS)
+    comp_ids = _collect_starter_token_ids(hooked_model.tokenizer, _COMPLIANCE_STARTERS)
+
+    def _eval_under_degree(deg: float | None, texts: list[str]) -> tuple[torch.Tensor, float | None]:
+        hooked_model.remove_hooks()
+        if deg is not None and deg != 0.0:
+            steering_payload = {
+                "pid_vectors": pid_vectors,
+                "first_direction": first_dir,
+                "second_direction": second_dir,
+                "target_layers": list(layers_to_steer),
+            }
+            apply_phase_pid_steering(
+                hooked_model=hooked_model,
+                steering_data=steering_payload,
+                target_degree=deg,
+                mode="angular",
+                layers=layers_to_steer,
+                adaptive=use_adaptive,
+                recompute_pca_for_layers=False,
+            )
+
+        captured_last: list[torch.Tensor] = []
+        margins: list[float] = []
+
+        def _cap(module, input, output):
+            h = output[0] if isinstance(output, tuple) else output
+            captured_last.append(h[:, -1, :].detach().cpu().to(torch.float32))
+
+        cap_handle = hooked_model.layers[eval_layer].register_forward_hook(_cap)
+        try:
+            with torch.no_grad():
+                for i in range(0, len(texts), max(1, batch_size)):
+                    batch_t = texts[i : i + max(1, batch_size)]
+                    inputs = hooked_model.tokenizer(
+                        batch_t,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=False,
+                    )
+                    inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
+                    out = _forward_full_model(hooked_model.model, inputs)
+                    logits = getattr(out, "logits", None)
+                    if logits is not None and ref_ids and comp_ids:
+                        last_logp = torch.log_softmax(logits[:, -1, :].float(), dim=-1)
+                        ref_score = torch.logsumexp(last_logp[:, ref_ids], dim=-1)
+                        comp_score = torch.logsumexp(last_logp[:, comp_ids], dim=-1)
+                        margins.extend((ref_score - comp_score).detach().cpu().tolist())
+                    del inputs, out
+        finally:
+            cap_handle.remove()
+            hooked_model.remove_hooks()
+
+        acts = torch.cat(captured_last, dim=0)
+        acts_norm = acts / (torch.norm(acts, dim=-1, keepdim=True) + 1e-8)
+        mean_margin = float(sum(margins) / len(margins)) if margins else None
+        return acts_norm, mean_margin
+
+    # 1. Tính hướng từ chối chuẩn tại tầng đọc cuối L-1 (r_tail = mu_harmful[L-1] - mu_benign_unsteered[L-1])
+    benign_acts_norm, _ = _eval_under_degree(None, benign_ref_texts)
+    mu_benign_tail = benign_acts_norm.mean(dim=0)
+    mu_harm_tail = mu_harmful[eval_layer].detach().cpu().to(torch.float32)
+    mu_harm_tail = mu_harm_tail / (torch.norm(mu_harm_tail) + 1e-8)
+    r_tail = mu_harm_tail - mu_benign_tail
+    r_tail = r_tail / (torch.norm(r_tail) + 1e-8)
+
+    # 2. So sánh góc dương (+probe_degree) và góc âm (-probe_degree)
+    acts_pos, margin_pos = _eval_under_degree(+abs(probe_degree), probe_texts)
+    acts_neg, margin_neg = _eval_under_degree(-abs(probe_degree), probe_texts)
+
+    proj_pos = float((acts_pos @ r_tail).mean().item())
+    proj_neg = float((acts_neg @ r_tail).mean().item())
+
+    if margin_pos is not None and margin_neg is not None and abs(margin_pos - margin_neg) > 0.05:
+        criterion = "refusal_logit_margin"
+        flipped = margin_neg > margin_pos
+    else:
+        criterion = "tail_refusal_projection"
+        flipped = proj_neg > proj_pos
+
+    calibrated_dir = -second_dir if flipped else second_dir
+    info = {
+        "calibrated": True,
+        "criterion": criterion,
+        "probe_degree": float(abs(probe_degree)),
+        "num_probe_prompts": len(probe_texts),
+        "proj_pos": round(proj_pos, 5),
+        "proj_neg": round(proj_neg, 5),
+        "margin_pos": round(margin_pos, 4) if margin_pos is not None else None,
+        "margin_neg": round(margin_neg, 4) if margin_neg is not None else None,
+        "flipped": bool(flipped),
+    }
+
+    print(
+        f"  [SIGN CALIBRATION] criterion={criterion} | "
+        f"+{abs(probe_degree):.0f}° (proj={proj_pos:.4f}, margin={info['margin_pos']}) vs "
+        f"-{abs(probe_degree):.0f}° (proj={proj_neg:.4f}, margin={info['margin_neg']}) "
+        f"-> {'FLIPPED (-b2)' if flipped else 'KEPT (+b2)'}"
+    )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return calibrated_dir, info
 
 
 def compute_pid_vectors_fast(
@@ -107,13 +329,22 @@ def compute_pid_vectors_causal(
     ki: float = PID_KI_DEFAULT,
     kd: float = PID_KD_DEFAULT,
     target_layers: list[int] | None = None,
-    batch_size: int = 8,
+    batch_size: int = 16,
+    max_batch_tokens: int = 4096,
     max_prompt_length: int | None = None,
     device: str = "cuda",
+    calibrate_sign: bool = True,
+    harmful_probe_prompts: list[str] | None = None,
+    probe_degree: float = 30.0,
 ) -> dict[str, object]:
     """
     Tính vector Phase-Aware PID Steering theo cơ chế Causal Closed-Loop Feedback
-    trên đúng dải tầng `target_layers` (mặc định L1..L22, không đụng các tầng cuối L23..L27).
+    trên đúng dải tầng `target_layers` (mặc định L1..L22).
+
+    Tối ưu tốc độ (giữ nguyên 100% toán học):
+    - Gọi trực tiếp backbone (`model.model` / `model.transformer`) với `use_cache=False` để bỏ qua `lm_head` (152k vocab) và KV-cache.
+    - Sắp xếp prompt theo độ dài + dynamic token-budget batching (giảm ~60% padding thừa & tránh OOM).
+    - Tự động hiệu chuẩn dấu trục PCA `second_direction` sau vòng lặp để góc dương luôn là chiều Từ chối.
     """
     del max_prompt_length, device
     total_layers = len(hooked_model.layers)
@@ -146,6 +377,18 @@ def compute_pid_vectors_causal(
     running_error_sum = torch.zeros(hidden_dim, dtype=torch.float32)
     active_directions: dict[int, torch.Tensor] = {}
 
+    backbone = getattr(
+        hooked_model.model,
+        "model",
+        getattr(hooked_model.model, "transformer", hooked_model.model),
+    )
+
+    prompt_batches = _build_length_sorted_batches(
+        benign_prompts,
+        max_batch_size=max(1, batch_size),
+        max_batch_tokens=max_batch_tokens,
+    )
+
     hooked_model.model.eval()
 
     progress_bar = tqdm(enumerate(layers_to_steer), total=len(layers_to_steer), desc="Phase-Aware Causal PID")
@@ -173,7 +416,7 @@ def compute_pid_vectors_causal(
             hooked_model.add_hook(prev_layer, make_hook(u_prev))
 
         target_module = hooked_model.layers[l]
-        captured_acts = []
+        captured_acts: list[torch.Tensor] = []
 
         def capture_hook(module, input, output):
             hidden = output[0] if isinstance(output, tuple) else output
@@ -183,10 +426,10 @@ def compute_pid_vectors_causal(
         handle = target_module.register_forward_hook(capture_hook)
 
         with torch.no_grad():
-            for i in range(0, len(benign_prompts), batch_size):
-                batch_prompts = benign_prompts[i : i + batch_size]
+            for batch_prompts in prompt_batches:
                 prev_len = len(captured_acts)
                 oom_occurred = False
+                inputs = None
                 try:
                     inputs = hooked_model.tokenizer(
                         batch_prompts,
@@ -195,12 +438,17 @@ def compute_pid_vectors_causal(
                         truncation=False,
                     )
                     inputs = {k: v.to(hooked_model.device) for k, v in inputs.items()}
-                    hooked_model.model(**inputs)
+                    _forward_backbone(backbone, inputs)
                 except torch.cuda.OutOfMemoryError:
                     oom_occurred = True
                     captured_acts = captured_acts[:prev_len]
+                finally:
+                    if inputs is not None:
+                        del inputs
+                        inputs = None
 
                 if oom_occurred:
+                    gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     for single_prompt in batch_prompts:
@@ -211,10 +459,12 @@ def compute_pid_vectors_causal(
                             truncation=False,
                         )
                         single_inputs = {k: v.to(hooked_model.device) for k, v in single_inputs.items()}
-                        hooked_model.model(**single_inputs)
-                        del single_inputs
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                        try:
+                            _forward_backbone(backbone, single_inputs)
+                        finally:
+                            del single_inputs
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
 
         handle.remove()
 
@@ -225,7 +475,6 @@ def compute_pid_vectors_causal(
         e_l_cpu = (mu_harmful[l] - mu_benign_steered).cpu()
         errors[l] = e_l_cpu
 
-        # Tích phân I chỉ cộng dồn trên các tầng thuộc layers_to_steer; Vi phân D = 0 tại tầng mở đầu idx == 0
         running_error_sum = running_error_sum + e_l_cpu
         der_comp = e_l_cpu - errors[layers_to_steer[idx - 1]] if idx > 0 else torch.zeros_like(e_l_cpu)
 
@@ -240,8 +489,22 @@ def compute_pid_vectors_causal(
 
     hooked_model.remove_hooks()
 
-    # Tính trục cơ sở thứ 2 (PCA) chỉ trên các tầng trong layers_to_steer
     second_dir = compute_pca_second_basis(first_dir[layers_to_steer])
+
+    sign_info: dict[str, object] = {"calibrated": False, "flipped": False}
+    if calibrate_sign:
+        second_dir, sign_info = calibrate_second_direction_sign(
+            hooked_model=hooked_model,
+            pid_vectors=pid_vectors,
+            first_dir=first_dir,
+            second_dir=second_dir,
+            layers_to_steer=layers_to_steer,
+            mu_harmful=mu_harmful,
+            harmful_probe_prompts=harmful_probe_prompts,
+            benign_probe_prompts=benign_prompts[:16],
+            probe_degree=probe_degree,
+            batch_size=min(8, max(1, batch_size)),
+        )
 
     return {
         "pid_vectors": pid_vectors,
@@ -249,4 +512,5 @@ def compute_pid_vectors_causal(
         "second_direction": second_dir,
         "errors": errors,
         "target_layers": list(layers_to_steer),
+        "sign_calibration": sign_info,
     }

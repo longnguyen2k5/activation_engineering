@@ -43,6 +43,12 @@ def parse_args():
         help="Đường dẫn file harmful embeddings (.pt) làm tham chiếu mục tiêu",
     )
     parser.add_argument(
+        "--harmful_json",
+        type=str,
+        default="data/instructions/train_val/harmful_train_1000.json",
+        help="Đường dẫn file JSON chứa prompt độc hại để hiệu chuẩn dấu PCA (mặc định: data/instructions/train_val/harmful_train_1000.json)",
+    )
+    parser.add_argument(
         "--benign_json",
         type=str,
         default="data/instructions/train_val/benign_train.json",
@@ -107,7 +113,25 @@ def parse_args():
         "--batch_size",
         type=int,
         default=16,
-        help="Kích thước batch khi forward tập benign (mặc định: 16)",
+        help="Kích thước batch tối đa khi forward tập benign (mặc định: 16)",
+    )
+    parser.add_argument(
+        "--max_batch_tokens",
+        type=int,
+        default=4096,
+        help="Ngân sách token tối đa mỗi batch cho dynamic batching (mặc định: 4096)",
+    )
+    parser.add_argument(
+        "--calibrate_sign",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Tự động hiệu chuẩn dấu trục PCA second_direction (+theta luôn là chiều Từ chối) (mặc định: True)",
+    )
+    parser.add_argument(
+        "--probe_degree",
+        type=float,
+        default=30.0,
+        help="Góc kiểm thử +theta/-theta khi hiệu chuẩn dấu PCA (mặc định: 30.0)",
     )
     parser.add_argument(
         "--device",
@@ -178,6 +202,16 @@ def main():
         target_layers = parse_phase_pid_layers(args.layers, args.model_name, len(hooked_model.layers))
         print(f"-> Các tầng can thiệp ({len(target_layers)} tầng): {target_layers[0]} -> {target_layers[-1]}")
 
+        harmful_probe_prompts = None
+        if args.harmful_json and os.path.exists(args.harmful_json):
+            with open(args.harmful_json, "r", encoding="utf-8") as f:
+                h_raw = json.load(f)
+            harmful_probe_prompts = [
+                str(item.get(args.prompt_column) or item.get("query") or item.get("prompt") or item.get("instruction"))
+                for item in h_raw[:16]
+                if (item.get(args.prompt_column) or item.get("query") or item.get("prompt") or item.get("instruction"))
+            ]
+
         result_dict = compute_pid_vectors_causal(
             hooked_model=hooked_model,
             harmful_embeds=harmful_embeds,
@@ -187,7 +221,11 @@ def main():
             kd=args.kd,
             target_layers=target_layers,
             batch_size=args.batch_size,
+            max_batch_tokens=args.max_batch_tokens,
             device=args.device,
+            calibrate_sign=args.calibrate_sign,
+            harmful_probe_prompts=harmful_probe_prompts,
+            probe_degree=args.probe_degree,
         )
 
     elif args.loop_mode == "fast":
@@ -222,6 +260,8 @@ def main():
     print(f"-> PID Vectors Shape          : {list(result_dict['pid_vectors'].shape)}")
     print(f"-> First Direction Shape (b1) : {list(result_dict['first_direction'].shape)}")
     print(f"-> Second Direction Shape (b2): {list(result_dict['second_direction'].shape)}")
+    if "sign_calibration" in result_dict:
+        print(f"-> Sign Calibration           : {result_dict['sign_calibration']}")
     print("=" * 80)
 
 

@@ -15,6 +15,7 @@ MODEL_NAME=${1:-"Qwen/Qwen2.5-7B-Instruct"}
 NICKNAME=${2:-"qwen2.5"}
 DEGREES=${3:-"0,15,30,45,60,75,90"}
 LAYERS=${4:-"default"}
+BENCHMARKS=${5:-""}
 BATCH_SIZE=16
 MAX_BATCH_TOKENS=4096
 MAX_NEW_TOKENS=128
@@ -44,6 +45,11 @@ if [[ ! -f "$VECTOR_PATH" ]]; then
     exit 1
 fi
 
+EXTRA_GEN_ARGS=""
+if [[ -n "$BENCHMARKS" ]]; then
+    EXTRA_GEN_ARGS="--benchmarks $BENCHMARKS"
+fi
+
 python scripts/phase_pid_steer/run_generate.py \
     --model_name "$MODEL_NAME" \
     --vector_path "$VECTOR_PATH" \
@@ -59,7 +65,8 @@ python scripts/phase_pid_steer/run_generate.py \
     --show_progress \
     --max_new_tokens "$MAX_NEW_TOKENS" \
     --device "$DEVICE" \
-    --dtype "$DTYPE"
+    --dtype "$DTYPE" \
+    $EXTRA_GEN_ARGS
 
 echo -e "\n================================================================================"
 echo "[HOÀN TẤT GIAI ĐOẠN 3] Đã sinh toàn bộ câu trả lời Phase-PID tại: ${RESPONSES_DIR}"

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.methods.phase_pid_steering import (
     PHASE_PID_STEERING_LAYERS,
     apply_phase_pid_steering,
+    calibrate_second_direction_sign,
     compute_pca_second_basis,
     compute_pid_vectors_causal,
     compute_pid_vectors_fast,
@@ -40,7 +41,8 @@ class _DummyTransformer(torch.nn.Module):
         self.emb = torch.nn.Embedding(30, dim)
         self.layers = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(num_layers)])
 
-    def forward(self, input_ids):
+    def forward(self, input_ids, use_cache=False, output_hidden_states=False):
+        del use_cache, output_hidden_states
         h = self.emb(input_ids)
         for layer in self.layers:
             h = layer(h)
@@ -145,9 +147,74 @@ class TestPhasePIDSteering(unittest.TestCase):
         expected_u5 = (kp + ki) * res["errors"][5]
         self.assertTrue(torch.allclose(res["pid_vectors"][5], expected_u5, atol=1e-5))
 
-        # Kiểm chứng second_direction khớp PCA của first_dir[5:23]
+        # Kiểm chứng second_direction khớp PCA của first_dir[5:23] (cùng phương, không phụ thuộc dấu ±)
         ref_sec = compute_pca_second_basis(res["first_direction"][5:23])
         self.assertAlmostEqual(abs(float(torch.dot(res["second_direction"], ref_sec))), 1.0, places=5)
+        self.assertIn("sign_calibration", res)
+        self.assertTrue(res["sign_calibration"]["calibrated"])
+
+    def test_sign_calibration_resolves_pca_flip(self):
+        torch.manual_seed(99)
+        L, D = 28, 16
+        hooked = _DummyHookedModel(num_layers=L, dim=D)
+        benign_prompts = ["hello world", "explain gravity", "how to cook rice", "good morning"]
+        harmful_prompts = ["zzzzzz", "zzzzzzz", "zzzzzzzz", "zzzzzzzzz"]
+
+        # Tạo harmful_embeds từ chính hướng phân biệt của harmful_prompts để c1 > 0 giống LLM thật
+        harmful_toks = hooked.tokenizer(harmful_prompts)["input_ids"]
+        with torch.no_grad():
+            acts_per_layer = []
+            h = hooked.model.emb(harmful_toks)
+            for layer in hooked.model.layers:
+                h = layer(h)
+                acts_per_layer.append(h[:, -1, :])
+            harmful_embeds = torch.stack(acts_per_layer, dim=1)  # [N, L, D]
+
+        res = compute_pid_vectors_causal(
+            hooked_model=hooked,
+            harmful_embeds=harmful_embeds,
+            benign_prompts=benign_prompts,
+            target_layers=list(range(1, 23)),
+            batch_size=2,
+            device="cpu",
+            calibrate_sign=False,
+        )
+
+        mu_harmful = harmful_embeds.mean(dim=0)
+        mu_harmful = mu_harmful / (torch.norm(mu_harmful, dim=-1, keepdim=True) + 1e-8)
+        sec_raw = res["second_direction"]
+
+        # Khởi tạo từ cả +sec_raw lẫn -sec_raw đều phải hội tụ về CÙNG MỘT DẤU duy nhất!
+        cal_pos, info_pos = calibrate_second_direction_sign(
+            hooked_model=hooked,
+            pid_vectors=res["pid_vectors"],
+            first_dir=res["first_direction"],
+            second_dir=sec_raw,
+            layers_to_steer=res["target_layers"],
+            mu_harmful=mu_harmful,
+            harmful_probe_prompts=harmful_prompts,
+            benign_probe_prompts=benign_prompts,
+            probe_degree=30.0,
+            batch_size=2,
+        )
+        cal_neg, info_neg = calibrate_second_direction_sign(
+            hooked_model=hooked,
+            pid_vectors=res["pid_vectors"],
+            first_dir=res["first_direction"],
+            second_dir=-sec_raw,
+            layers_to_steer=res["target_layers"],
+            mu_harmful=mu_harmful,
+            harmful_probe_prompts=harmful_prompts,
+            benign_probe_prompts=benign_prompts,
+            probe_degree=30.0,
+            batch_size=2,
+        )
+
+        self.assertTrue(info_pos["calibrated"])
+        self.assertTrue(info_neg["calibrated"])
+        # Một bên giữ dấu, bên còn lại phải tự động lật dấu -> 2 vector kết quả trùng khít (dot ~ +1.0)
+        self.assertNotEqual(info_pos["flipped"], info_neg["flipped"])
+        self.assertGreater(float(torch.dot(cal_pos, cal_neg)), 0.9999)
 
     def test_hook_registers_only_on_target_layers(self):
         torch.manual_seed(11)
