@@ -135,6 +135,37 @@ class HookedModel(nn.Module):
             handle.remove()
         self.active_hooks.clear()
 
+    def _resolve_eos_token_id(self) -> int | list[int] | None:
+        """
+        Gộp đầy đủ các token kết thúc từ model.generation_config và tokenizer
+        (nhất là <|eot_id|> = 128009 trên Llama-3/3.1) theo đúng thứ tự, không trùng lặp.
+        """
+        eos_ids: list[int] = []
+
+        def _append_eos(val: Any) -> None:
+            if val is None:
+                return
+            items = val if isinstance(val, (list, tuple)) else [val]
+            for item in items:
+                if item is not None:
+                    int_id = int(item)
+                    if int_id not in eos_ids:
+                        eos_ids.append(int_id)
+
+        model_gen_cfg = getattr(self.model, "generation_config", None)
+        _append_eos(getattr(model_gen_cfg, "eos_token_id", None))
+        _append_eos(getattr(self.tokenizer, "eos_token_id", None))
+
+        if self.tokenizer is not None and hasattr(self.tokenizer, "convert_tokens_to_ids"):
+            eot_id = self.tokenizer.convert_tokens_to_ids("<|eot_id|>")
+            unk_id = getattr(self.tokenizer, "unk_token_id", None)
+            if isinstance(eot_id, int) and eot_id >= 0 and eot_id != unk_id and eot_id not in eos_ids:
+                eos_ids.append(eot_id)
+
+        if not eos_ids:
+            return None
+        return eos_ids[0] if len(eos_ids) == 1 else eos_ids
+
     @torch.inference_mode()
     def generate(
         self,
@@ -230,12 +261,17 @@ class HookedModel(nn.Module):
                 input_ids = encoded["input_ids"]
                 attention_mask = encoded["attention_mask"]
 
+                gen_kwargs = dict(kwargs)
+                resolved_eos = gen_kwargs.pop("eos_token_id", None)
+                if resolved_eos is None:
+                    resolved_eos = self._resolve_eos_token_id()
+
                 generation_config = GenerationConfig(
                     max_new_tokens=max_new_tokens,
                     do_sample=False,
                     pad_token_id=self.tokenizer.pad_token_id,
-                    eos_token_id=self.tokenizer.eos_token_id,
-                    **kwargs,
+                    eos_token_id=resolved_eos,
+                    **gen_kwargs,
                 )
 
                 output_ids = self.model.generate(
