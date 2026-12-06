@@ -16,9 +16,9 @@ from scripts.analysis.run_multi_model_h_probe import (
     compute_discrete_derivative,
     derive_nickname,
     detect_post_peak_decline_window,
+    plot_cross_model_h_derivative,
     plot_cross_model_h_grid,
     plot_cross_model_normalized_depth,
-    plot_cross_model_orth_norm_derivative,
     plot_single_model_h_and_norm,
     save_cross_model_summary_csv,
     stream_h_and_norm_stats,
@@ -232,9 +232,13 @@ class TestMultiModelHProbe(unittest.TestCase):
             _synthetic_model_summary("Qwen/Qwen2.5-3B-Instruct", "qwen2.5-3b", 36, has_decline=False, norm_scale=0.5),
         ]
 
-        # Kiểm tra độ dài đạo hàm rời rạc orth_norm_delta_curves = num_layers - 1
+        # Kiểm tra độ dài đạo hàm rời rạc h_delta_curves & orth_norm_delta_curves = num_layers - 1
         for s in summaries:
+            self.assertEqual(len(s["h_delta_curves"]["harmful_train"]), s["num_layers"] - 1)
             self.assertEqual(len(s["orth_norm_delta_curves"]["harmful_train"]), s["num_layers"] - 1)
+        # Model có vùng nghịch biến (Qwen, Llama) phải xuất hiện các giá trị Δ%h < 0
+        self.assertTrue(any(v < 0 for v in summaries[0]["h_delta_curves"]["harmful_train"]))
+        self.assertTrue(any(v < 0 for v in summaries[1]["h_delta_curves"]["harmful_train"]))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             single_png = os.path.join(tmpdir, "single.png")
@@ -264,7 +268,7 @@ class TestMultiModelHProbe(unittest.TestCase):
             self.assertAlmostEqual(float(plotted_y0[-1]), summaries[0]["norm_curves"]["harmful_train"][-1], places=2)
             self.assertGreater(float(plotted_y0[-1]), 200.0)
 
-            plot_cross_model_orth_norm_derivative(summaries, deriv_png, dpi=100)
+            plot_cross_model_h_derivative(summaries, deriv_png, dpi=100)
             save_cross_model_summary_csv(summaries, summary_csv)
 
             for path in (single_png, grid_png, depth_png, deriv_png, summary_csv):

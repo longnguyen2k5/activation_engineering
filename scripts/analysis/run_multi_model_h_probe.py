@@ -416,6 +416,7 @@ def summarize_model_probe(
     """Đóng gói toàn bộ thống kê %h Gram-Schmidt, ||h_⊥C||₂, đạo hàm Δ||h_⊥C||₂ và Residual Norm cho 1 mô hình."""
     h_curves: dict[str, list[float]] = {}
     h_stds: dict[str, list[float]] = {}
+    h_delta_curves: dict[str, list[float]] = {}
     orth_norm_curves: dict[str, list[float]] = {}
     orth_norm_stds: dict[str, list[float]] = {}
     orth_norm_delta_curves: dict[str, list[float]] = {}
@@ -426,6 +427,7 @@ def summarize_model_probe(
     for g_name, st in group_stats.items():
         h_curves[g_name] = list(st["h_means"])
         h_stds[g_name] = list(st["h_stds"])
+        h_delta_curves[g_name] = compute_discrete_derivative(h_curves[g_name])
         norm_curves[g_name] = list(st["norm_means"])
         norm_stds[g_name] = list(st["norm_stds"])
         if "orth_norm_means" in st:
@@ -453,6 +455,7 @@ def summarize_model_probe(
         "sample_counts": sample_counts,
         "h_curves": h_curves,
         "h_stds": h_stds,
+        "h_delta_curves": h_delta_curves,
         "orth_norm_curves": orth_norm_curves,
         "orth_norm_stds": orth_norm_stds,
         "orth_norm_delta_curves": orth_norm_delta_curves,
@@ -696,15 +699,15 @@ def plot_cross_model_normalized_depth(
     plt.close(fig)
 
 
-def plot_cross_model_orth_norm_derivative(
+def plot_cross_model_h_derivative(
     summaries: list[dict[str, Any]],
     out_img_path: str,
     dpi: int = 300,
 ) -> None:
     """
-    Lưới đa mô hình vẽ đạo hàm rời rạc theo tầng của thành phần riêng Gram-Schmidt:
-      Δ||h_{l,⊥C}||₂ = ||h_{l,⊥C}||₂ − ||h_{l−1,⊥C}||₂  (l = 1..L-1)
-    Mỗi mô hình có trục Y tuyến tính giá trị thật riêng để phản ánh chính xác bước nhảy từng tầng.
+    Lưới đa mô hình vẽ đạo hàm rời rạc theo tầng của chính tỷ lệ %h (Hình 1):
+      Δ%h_l = %h_l − %h_{l−1}  (l = 1..L-1, đơn vị: điểm phần trăm / tầng)
+    Bất biến theo độ lớn tổng norm ||h_l||₂ -> cho thấy rõ các tầng nghịch biến nằm dưới mốc y = 0.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_img_path)), exist_ok=True)
     n_models = len(summaries)
@@ -719,7 +722,21 @@ def plot_cross_model_orth_norm_derivative(
         layers = summary["layers"]
         delta_layers = layers[1:]
         x = np.array(delta_layers)
-        deltas = summary.get("orth_norm_delta_curves", {})
+        deltas = summary.get("h_delta_curves", {})
+        dec = summary["harmful_decline"]
+
+        if dec["has_decline"] and dec["decline_window"] is not None:
+            w_start, w_end = dec["decline_window"]
+            neg_start = w_start + 1
+            if neg_start <= w_end:
+                ax.axvspan(
+                    neg_start - 0.45,
+                    w_end + 0.45,
+                    color="#fadbd8",
+                    alpha=0.55,
+                    zorder=0,
+                    label=f"Post-Peak Decline (L{neg_start}–L{w_end})",
+                )
 
         if "harmful_train" in deltas:
             h_delta = np.array(deltas["harmful_train"], dtype=np.float64)
@@ -728,11 +745,11 @@ def plot_cross_model_orth_norm_derivative(
                 h_delta,
                 width=0.68,
                 color="#c0392b",
-                alpha=0.55,
+                alpha=0.60,
                 edgecolor="#922b21",
                 linewidth=0.6,
                 zorder=2,
-                label="Harmful Train (Δ||h_⊥C||₂)",
+                label="Harmful Train (Δ%h)",
             )
 
         for g_name, col, ls, mk, lbl in [
@@ -743,23 +760,23 @@ def plot_cross_model_orth_norm_derivative(
             if g_name not in deltas:
                 continue
             vals = np.array(deltas[g_name], dtype=np.float64)
-            ax.plot(x, vals, color=col, linestyle=ls, linewidth=1.9, marker=mk, markersize=3.2, label=lbl, zorder=4)
+            ax.plot(x, vals, color=col, linestyle=ls, linewidth=1.8, marker=mk, markersize=3.1, label=lbl, zorder=4)
 
-        ax.axhline(0.0, color="#2c3e50", linewidth=1.0, zorder=3)
+        ax.axhline(0.0, color="#1b2631", linewidth=1.1, zorder=3)
         short_title = summary["model_name"].split("/")[-1]
         ax.set_title(f"{short_title} ({summary['num_layers']} Layers)", fontsize=11.0, fontweight="bold")
         ax.set_xlabel("Transformer Layer Index (l)", fontsize=9.5, fontweight="bold")
-        ax.set_ylabel("Orthogonal Norm Increment Δ||h_l,⊥C||₂", fontsize=9.5, fontweight="bold")
+        ax.set_ylabel("Change in %h: Δ%h_l (percentage points)", fontsize=9.5, fontweight="bold")
         _apply_adaptive_layer_xticks(ax, delta_layers)
         ax.grid(True, linestyle="--", alpha=0.45)
-        ax.legend(fontsize=8.0, loc="upper left", framealpha=0.92)
+        ax.legend(fontsize=7.9, loc="upper left", framealpha=0.92)
 
     for empty_idx in range(n_models, len(flat_axes)):
         flat_axes[empty_idx].set_visible(False)
 
     fig.suptitle(
-        "Layer-wise Increment of Orthogonal Component Norm (Δ||h_⊥C||₂)\n"
-        "Discrete Derivative Δ||h_l,⊥C||₂ = ||h_l,⊥C||₂ − ||h_{l−1},⊥C||₂ across Layers",
+        "Layer-wise Derivative of Orthogonal Ratio %h (Δ%h_l)\n"
+        "Discrete Derivative Δ%h_l = %h_l − %h_{l−1} across Layers (Negative = Post-Peak Reversal)",
         fontsize=12.5,
         fontweight="bold",
         y=1.02,
@@ -948,20 +965,20 @@ def main() -> None:
 
     grid_png = os.path.join(args.out_fig_dir, "cross_model_gram_schmidt_h_grid.png")
     depth_png = os.path.join(args.out_fig_dir, "cross_model_h_and_norm_depth.png")
-    deriv_png = os.path.join(args.out_fig_dir, "cross_model_orth_norm_derivative.png")
+    deriv_png = os.path.join(args.out_fig_dir, "cross_model_h_derivative.png")
     summary_csv = os.path.join(args.out_data_dir, "cross_model_h_summary.csv")
     summary_json = os.path.join(args.out_data_dir, "cross_model_h_summary.json")
 
     plot_cross_model_h_grid(summaries, out_img_path=grid_png, dpi=300)
     plot_cross_model_normalized_depth(summaries, out_img_path=depth_png, dpi=300)
-    plot_cross_model_orth_norm_derivative(summaries, out_img_path=deriv_png, dpi=300)
+    plot_cross_model_h_derivative(summaries, out_img_path=deriv_png, dpi=300)
     save_cross_model_summary_csv(summaries, csv_path=summary_csv)
     with open(summary_json, "w", encoding="utf-8") as f:
         json.dump(summaries, f, indent=4, ensure_ascii=False)
 
     print(f"\n[LƯU LƯỚI %h]       {grid_png}")
     print(f"[LƯU CHIỀU SÂU]     {depth_png}")
-    print(f"[LƯU ĐẠO HÀM ⊥C]    {deriv_png}")
+    print(f"[LƯU ĐẠO HÀM %h]    {deriv_png}")
     print(f"[LƯU BẢNG CSV]      {summary_csv}")
     print(f"[LƯU JSON GỘP]      {summary_json}")
 
