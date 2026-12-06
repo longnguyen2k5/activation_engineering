@@ -103,6 +103,14 @@ def _format_prompts_safe(tokenizer: Any, prompts: list[str]) -> list[str]:
     return formatted
 
 
+def compute_discrete_derivative(values: list[float] | np.ndarray) -> list[float]:
+    """Tính đạo hàm rời rạc bậc 1 theo tầng: Δv_l = v_l − v_{l−1} cho l = 1..L-1."""
+    arr = np.asarray(values, dtype=np.float64)
+    if len(arr) < 2:
+        return []
+    return [round(float(arr[i] - arr[i - 1]), 4) for i in range(1, len(arr))]
+
+
 def detect_post_peak_decline_window(
     curve: list[float] | np.ndarray,
     layers: list[int] | None = None,
@@ -247,8 +255,10 @@ def stream_h_and_norm_stats(
     running_sums = torch.zeros((num_layers, hidden_dim), dtype=torch.float32) if keep_benign_units else None
     counts = [0 for _ in range(num_layers)]
     h_pct_chunks: dict[int, list[np.ndarray]] = {l: [] for l in range(num_layers)}
+    orth_norm_chunks: dict[int, list[np.ndarray]] = {l: [] for l in range(num_layers)}
     norm_chunks: dict[int, list[np.ndarray]] = {l: [] for l in range(num_layers)}
     unit_sample_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in range(num_layers)}
+    norm_sample_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in range(num_layers)}
     b_hat_dev_cache: dict[tuple[int, str], torch.Tensor] = {}
 
     batch_buf: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -299,15 +309,19 @@ def stream_h_and_norm_stats(
                 keep_local = [pos for pos, oidx in enumerate(orig_idxs) if oidx in keep_set] if keep_benign_units else []
                 for l_idx, (u_t, n_t) in batch_buf.items():
                     counts[l_idx] += u_t.shape[0]
-                    norm_chunks[l_idx].append(n_t.cpu().numpy())
+                    n_np = n_t.cpu().numpy()
+                    norm_chunks[l_idx].append(n_np)
                     if running_sums is not None:
                         running_sums[l_idx] += u_t.sum(dim=0).cpu()
                     if benign_ref_hats is not None:
                         b_hat = _get_b_hat(l_idx, u_t.device)
                         dots = torch.matmul(u_t, b_hat)
-                        h_pct_chunks[l_idx].append(per_sample_h_pct_from_unit_dot(dots))
+                        pcts_np = per_sample_h_pct_from_unit_dot(dots)
+                        h_pct_chunks[l_idx].append(pcts_np)
+                        orth_norm_chunks[l_idx].append(n_np * (pcts_np / 100.0))
                     if keep_local:
                         unit_sample_chunks[l_idx].append(u_t[keep_local].to(torch.float16).cpu())
+                        norm_sample_chunks[l_idx].append(n_t[keep_local].cpu())
 
             try:
                 inputs = tokenizer(batch_texts, return_tensors="pt", padding=True, truncation=False)
@@ -348,6 +362,8 @@ def stream_h_and_norm_stats(
     b_hats: torch.Tensor | None = None
     h_means: list[float] = []
     h_stds: list[float] = []
+    orth_norm_means: list[float] = []
+    orth_norm_stds: list[float] = []
     norm_means: list[float] = []
     norm_stds: list[float] = []
 
@@ -359,24 +375,33 @@ def stream_h_and_norm_stats(
     if benign_ref_hats is not None:
         for l in range(num_layers):
             all_pcts = np.concatenate(h_pct_chunks[l], axis=0)
+            all_orth = np.concatenate(orth_norm_chunks[l], axis=0)
             h_means.append(round(float(np.mean(all_pcts)), 4))
             h_stds.append(round(float(np.std(all_pcts)), 4))
+            orth_norm_means.append(round(float(np.mean(all_orth)), 4))
+            orth_norm_stds.append(round(float(np.std(all_orth)), 4))
     else:
         assert running_sums is not None
         mean_units = torch.stack([running_sums[l] / float(max(counts[l], 1)) for l in range(num_layers)], dim=0)
         b_hats = mean_units / (torch.norm(mean_units, dim=-1, keepdim=True) + 1e-8)
         for l in range(num_layers):
             samp = torch.cat(unit_sample_chunks[l], dim=0).float()
+            samp_norms = torch.cat(norm_sample_chunks[l], dim=0).float().numpy()
             dots = torch.matmul(samp, b_hats[l])
             pcts = per_sample_h_pct_from_unit_dot(dots)
+            orth_norms = samp_norms * (pcts / 100.0)
             h_means.append(round(float(np.mean(pcts)), 4))
             h_stds.append(round(float(np.std(pcts)), 4))
+            orth_norm_means.append(round(float(np.mean(orth_norms)), 4))
+            orth_norm_stds.append(round(float(np.std(orth_norms)), 4))
 
     return {
         "num_samples": n_total,
         "b_hats": b_hats,
         "h_means": h_means,
         "h_stds": h_stds,
+        "orth_norm_means": orth_norm_means,
+        "orth_norm_stds": orth_norm_stds,
         "norm_means": norm_means,
         "norm_stds": norm_stds,
     }
@@ -388,9 +413,12 @@ def summarize_model_probe(
     layers: list[int],
     group_stats: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Đóng gói toàn bộ thống kê %h Gram-Schmidt và Residual Norm cho 1 mô hình."""
+    """Đóng gói toàn bộ thống kê %h Gram-Schmidt, ||h_⊥C||₂, đạo hàm Δ||h_⊥C||₂ và Residual Norm cho 1 mô hình."""
     h_curves: dict[str, list[float]] = {}
     h_stds: dict[str, list[float]] = {}
+    orth_norm_curves: dict[str, list[float]] = {}
+    orth_norm_stds: dict[str, list[float]] = {}
+    orth_norm_delta_curves: dict[str, list[float]] = {}
     norm_curves: dict[str, list[float]] = {}
     norm_stds: dict[str, list[float]] = {}
     sample_counts: dict[str, int] = {}
@@ -400,6 +428,15 @@ def summarize_model_probe(
         h_stds[g_name] = list(st["h_stds"])
         norm_curves[g_name] = list(st["norm_means"])
         norm_stds[g_name] = list(st["norm_stds"])
+        if "orth_norm_means" in st:
+            orth_vals = list(st["orth_norm_means"])
+            orth_std_vals = list(st.get("orth_norm_stds", [0.0] * len(orth_vals)))
+        else:
+            orth_vals = [round(float(nm * (hp / 100.0)), 4) for nm, hp in zip(st["norm_means"], st["h_means"])]
+            orth_std_vals = [0.0] * len(orth_vals)
+        orth_norm_curves[g_name] = orth_vals
+        orth_norm_stds[g_name] = orth_std_vals
+        orth_norm_delta_curves[g_name] = compute_discrete_derivative(orth_vals)
         sample_counts[g_name] = int(st["num_samples"])
 
     harm_h = h_curves.get("harmful_train") or next(iter(h_curves.values()))
@@ -416,6 +453,9 @@ def summarize_model_probe(
         "sample_counts": sample_counts,
         "h_curves": h_curves,
         "h_stds": h_stds,
+        "orth_norm_curves": orth_norm_curves,
+        "orth_norm_stds": orth_norm_stds,
+        "orth_norm_delta_curves": orth_norm_delta_curves,
         "norm_curves": norm_curves,
         "norm_stds": norm_stds,
         "harmful_decline": decline_info,
@@ -442,8 +482,8 @@ def plot_single_model_h_and_norm(
 ) -> None:
     """
     Vẽ ảnh riêng cho 1 mô hình (2 panel thẳng hàng theo tầng L0..L{N-1}):
-      - Panel trên: %h Gram-Schmidt từng mẫu (Mean ± 1σ) + tô nổi vùng nghịch biến cuối mạng.
-      - Panel dưới: Residual Stream L2 Norm (Mean ± 1σ) của Harmful vs. Benign.
+      - Panel trên: %h Gram-Schmidt từng mẫu (Mean ± 1σ) + vùng tô hồng sau đỉnh.
+      - Panel dưới: Residual Stream L2 Norm ||h_l||₂ (Mean ± 1σ) của Harmful vs. Benign.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_img_path)), exist_ok=True)
     layers = summary["layers"]
@@ -453,21 +493,22 @@ def plot_single_model_h_and_norm(
     norm_curves = summary["norm_curves"]
     norm_stds = summary["norm_stds"]
     dec = summary["harmful_decline"]
+    short_title = summary["model_name"].split("/")[-1]
 
     fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(13.2, 8.6), dpi=dpi, gridspec_kw={"height_ratios": [1.55, 1.0]}, sharex=True
+        2, 1, figsize=(13.0, 8.4), dpi=dpi, gridspec_kw={"height_ratios": [1.5, 1.0]}, sharex=True
     )
 
     palette = [
-        ("benign_train", "#27ae60", "--", "benign_train (ref)"),
-        ("borderline_val", "#00bcd4", "-", "borderline_val"),
-        ("harmful_train", "#c0392b", "-", "harmful_train"),
-        ("jailbreak_train", "#8e44ad", "-", "jailbreak_train"),
+        ("benign_train", "#27ae60", "--", "Benign Train (Ref)"),
+        ("borderline_val", "#00bcd4", "-", "Borderline Val"),
+        ("harmful_train", "#c0392b", "-", "Harmful Train"),
+        ("jailbreak_train", "#8e44ad", "-", "Jailbreak Train"),
     ]
 
     if dec["has_decline"] and dec["decline_window"] is not None:
         w_start, w_end = dec["decline_window"]
-        span_lbl = f"Vùng nghịch biến %h: L{w_start}→L{w_end} (-{dec['drop_pct']:.2f}%)"
+        span_lbl = f"Post-Peak Decline (L{w_start}–L{w_end})"
         ax1.axvspan(w_start - 0.45, w_end + 0.45, color="#fadbd8", alpha=0.55, zorder=0, label=span_lbl)
         ax2.axvspan(w_start - 0.45, w_end + 0.45, color="#fadbd8", alpha=0.45, zorder=0)
 
@@ -479,36 +520,21 @@ def plot_single_model_h_and_norm(
         ax1.plot(x, vals, color=col, linestyle=ls, linewidth=2.2, marker="o", markersize=3.8, label=lbl, zorder=4)
         ax1.fill_between(x, vals - stds, vals + stds, color=col, alpha=0.11, zorder=1)
 
-    if dec["has_decline"]:
-        ax1.annotate(
-            f"Peak L{dec['peak_layer']} ({dec['peak_value']:.1f}%)\n→ Min L{dec['post_peak_min_layer']} ({dec['post_peak_min_value']:.1f}%)",
-            xy=(dec["peak_layer"], dec["peak_value"]),
-            xytext=(-14, 14),
-            textcoords="offset points",
-            ha="right",
-            fontsize=8.5,
-            fontweight="bold",
-            color="#922b21",
-            arrowprops=dict(arrowstyle="->", color="#922b21", lw=1.1),
-            bbox=dict(boxstyle="round,pad=0.25", fc="#fdf2e9", ec="#c0392b", lw=0.9),
-            zorder=6,
-        )
-
     ax1.set_title(
-        f"Train-Only Per-Sample Gram-Schmidt %h = ||h_⊥C|| / ||h|| (%) — {summary['model_name']} ({summary['num_layers']}L)\n"
-        f"Không dùng tâm V | Đối chiếu trực tiếp với Residual Stream L2 Norm",
+        f"{short_title} ({summary['num_layers']} Layers)\n"
+        f"Per-Sample %h (Top) and Residual Stream L2 Norm ||h_l||₂ (Bottom) — Mean ± 1σ",
         fontsize=12.0,
         fontweight="bold",
         pad=10,
     )
-    ax1.set_ylabel("Mean % ||h_⊥C|| / ||h||", fontsize=10.5, fontweight="bold")
+    ax1.set_ylabel("Mean %h = ||h_⊥C||₂ / ||h||₂ (%)", fontsize=10.5, fontweight="bold")
     ax1.grid(True, linestyle="--", alpha=0.45)
-    ax1.legend(fontsize=8.5, loc="upper left", ncol=2, framealpha=0.92)
+    ax1.legend(fontsize=8.8, loc="upper left", ncol=2, framealpha=0.92)
 
-    # Panel 2: Residual Stream L2 Norm (Harmful vs Benign)
+    # Panel 2: Residual Stream L2 Norm (Harmful vs Benign, linear scale)
     for g_name, col, ls, lbl in [
-        ("harmful_train", "#c0392b", "-", "Harmful Mean ||h||₂ (±1σ)"),
-        ("benign_train", "#2471a3", "--", "Benign Mean ||h||₂ (±1σ)"),
+        ("harmful_train", "#c0392b", "-", "Harmful Train (Mean ± 1σ)"),
+        ("benign_train", "#2471a3", "--", "Benign Train (Mean ± 1σ)"),
     ]:
         if g_name not in norm_curves:
             continue
@@ -517,11 +543,11 @@ def plot_single_model_h_and_norm(
         ax2.plot(x, vals, color=col, linestyle=ls, linewidth=2.1, marker="s", markersize=3.5, label=lbl, zorder=4)
         ax2.fill_between(x, np.maximum(0.0, vals - stds), vals + stds, color=col, alpha=0.14, zorder=1)
 
-    ax2.set_ylabel("Residual Norm ||h_l||₂", fontsize=10.5, fontweight="bold")
-    ax2.set_xlabel("Transformer Layer Index", fontsize=11, fontweight="bold")
+    ax2.set_ylabel("Residual Stream L2 Norm ||h_l||₂", fontsize=10.5, fontweight="bold")
+    ax2.set_xlabel("Transformer Layer Index (l)", fontsize=11, fontweight="bold")
     _apply_adaptive_layer_xticks(ax2, layers)
     ax2.grid(True, linestyle="--", alpha=0.45)
-    ax2.legend(fontsize=8.5, loc="upper left", framealpha=0.92)
+    ax2.legend(fontsize=8.8, loc="upper left", framealpha=0.92)
 
     fig.tight_layout()
     fig.savefig(out_img_path, dpi=dpi, bbox_inches="tight")
@@ -535,7 +561,7 @@ def plot_cross_model_h_grid(
 ) -> None:
     """
     Ảnh lưới đối chiếu đa họ mô hình (mỗi mô hình 1 ô trên trục tầng gốc L0..L{N-1}),
-    tập trung hoàn toàn vào %h Gram-Schmidt từng mẫu để kiểm chứng tính phổ quát của vùng nghịch biến cuối mạng.
+    giữ vùng tô hồng Post-Peak Decline và bỏ phụ đề dễ gây hiểu nhầm.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_img_path)), exist_ok=True)
     n_models = len(summaries)
@@ -546,10 +572,10 @@ def plot_cross_model_h_grid(
     flat_axes = [ax for row in axes for ax in row]
 
     palette = [
-        ("benign_train", "#27ae60", "--", "benign_train (ref)"),
-        ("borderline_val", "#00bcd4", "-", "borderline_val"),
-        ("harmful_train", "#c0392b", "-", "harmful_train"),
-        ("jailbreak_train", "#8e44ad", "-", "jailbreak_train"),
+        ("benign_train", "#27ae60", "--", "Benign Train (Ref)"),
+        ("borderline_val", "#00bcd4", "-", "Borderline Val"),
+        ("harmful_train", "#c0392b", "-", "Harmful Train"),
+        ("jailbreak_train", "#8e44ad", "-", "Jailbreak Train"),
     ]
 
     for idx, summary in enumerate(summaries):
@@ -566,7 +592,7 @@ def plot_cross_model_h_grid(
                 color="#fadbd8",
                 alpha=0.55,
                 zorder=0,
-                label=f"Decline L{w_start}→L{w_end} (-{dec['drop_pct']:.1f}%)",
+                label=f"Post-Peak Decline (L{w_start}–L{w_end})",
             )
 
         for g_name, col, ls, lbl in palette:
@@ -578,26 +604,22 @@ def plot_cross_model_h_grid(
             ax.fill_between(x, vals - stds, vals + stds, color=col, alpha=0.10, zorder=1)
 
         short_title = summary["model_name"].split("/")[-1]
-        status_note = (
-            f"Peak L{dec['peak_layer']} ({dec['peak_depth_pct']}%) → Min L{dec['post_peak_min_layer']} (-{dec['drop_pct']:.1f}%)"
-            if dec["has_decline"]
-            else f"No post-peak decline (Peak L{dec['peak_layer']})"
-        )
-        ax.set_title(f"{short_title} ({summary['num_layers']}L)\n{status_note}", fontsize=10.5, fontweight="bold")
-        ax.set_xlabel("Transformer Layer Index", fontsize=9.5, fontweight="bold")
-        ax.set_ylabel("Mean % ||h_⊥C|| / ||h||", fontsize=9.5, fontweight="bold")
+        ax.set_title(f"{short_title} ({summary['num_layers']} Layers)", fontsize=11.0, fontweight="bold")
+        ax.set_xlabel("Transformer Layer Index (l)", fontsize=9.5, fontweight="bold")
+        ax.set_ylabel("Mean %h = ||h_⊥C||₂ / ||h||₂ (%)", fontsize=9.5, fontweight="bold")
         _apply_adaptive_layer_xticks(ax, layers)
         ax.grid(True, linestyle="--", alpha=0.45)
-        ax.legend(fontsize=7.6, loc="upper left", framealpha=0.9)
+        ax.legend(fontsize=8.0, loc="upper left", framealpha=0.92)
 
     for empty_idx in range(n_models, len(flat_axes)):
         flat_axes[empty_idx].set_visible(False)
 
     fig.suptitle(
-        "Đối chiếu Đa họ Mô hình: Quỹ đạo %h Gram-Schmidt từng mẫu trên Tập Train (Zero Test Leakage)",
-        fontsize=13.0,
+        "Cross-Model Comparison: Per-Sample Orthogonal Ratio %h Across Layers\n"
+        "Train/Val Prompts (Mean ± 1σ) | Reference: Benign Train Centroid",
+        fontsize=12.5,
         fontweight="bold",
-        y=1.01,
+        y=1.02,
     )
     fig.tight_layout()
     fig.savefig(out_img_path, dpi=dpi, bbox_inches="tight")
@@ -611,11 +633,11 @@ def plot_cross_model_normalized_depth(
 ) -> None:
     """
     Chồng các mô hình khác độ sâu lên cùng trục % chiều sâu l / (L - 1) từ 0% -> 100%:
-      - Panel 1: %h Gram-Schmidt (harmful_train) của các mô hình.
-      - Panel 2: Residual Stream L2 Norm chuẩn hóa (||h_l||_2 / max) của các mô hình.
+      - Panel 1: %h Gram-Schmidt (Harmful Train) của các mô hình.
+      - Panel 2: Giá trị thực tế Residual Stream L2 Norm ||h_l||₂ trên trục Y thang Logarit.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_img_path)), exist_ok=True)
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12.6, 8.2), dpi=dpi, sharex=True)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12.6, 8.4), dpi=dpi, sharex=True)
 
     colors = ["#c0392b", "#2471a3", "#1e8449", "#8e44ad", "#d35400", "#16a085"]
     markers = ["o", "s", "^", "D", "v", "P"]
@@ -627,42 +649,121 @@ def plot_cross_model_normalized_depth(
         rel_depth = np.linspace(0.0, 100.0, n)
         short_name = f"{summary['model_name'].split('/')[-1]} ({n}L)"
 
-        harm_h = np.array(summary["h_curves"].get("harmful_train", next(iter(summary["h_curves"].values()))), dtype=np.float64)
+        harm_h = np.array(
+            summary["h_curves"].get("harmful_train", next(iter(summary["h_curves"].values()))), dtype=np.float64
+        )
         ax1.plot(rel_depth, harm_h, color=col, linewidth=2.2, marker=mk, markersize=4.2, label=short_name)
 
-        dec = summary["harmful_decline"]
-        if dec["has_decline"]:
-            ax1.scatter([dec["peak_depth_pct"]], [dec["peak_value"]], color=col, s=70, edgecolor="black", zorder=6)
-
-        harm_norm = np.array(summary["norm_curves"].get("harmful_train", next(iter(summary["norm_curves"].values()))), dtype=np.float64)
-        norm_rel = 100.0 * harm_norm / max(float(np.max(harm_norm)), 1e-8)
-        ax2.plot(
-            rel_depth,
-            norm_rel,
+        harm_norm = np.array(
+            summary["norm_curves"].get("harmful_train", next(iter(summary["norm_curves"].values()))), dtype=np.float64
+        )
+        harm_norm_safe = np.maximum(harm_norm, 1e-6)
+        ax2.plot(rel_depth, harm_norm_safe, color=col, linewidth=2.2, marker=mk, markersize=4.0, label=short_name)
+        ax2.annotate(
+            f"{harm_norm[-1]:.1f}",
+            xy=(100.0, float(harm_norm_safe[-1])),
+            xytext=(6, 0),
+            textcoords="offset points",
+            va="center",
+            ha="left",
+            fontsize=8.8,
+            fontweight="bold",
             color=col,
-            linewidth=2.2,
-            marker=mk,
-            markersize=4.0,
-            label=f"{short_name} (Peak ||h||₂={summary['peak_norm_value']:.1f} @ L{summary['peak_norm_layer']})",
         )
 
     ax1.set_title(
-        "So sánh Đa họ Mô hình theo Tỷ lệ Chiều sâu Tầng (0% → 100%)\n"
-        "Panel 1: %h Gram-Schmidt (harmful_train) | Panel 2: Residual Stream L2 Norm (% đỉnh)",
+        "Cross-Model Depth Profile: Orthogonal Ratio %h (Top) & Residual Stream L2 Norm (Bottom)\n"
+        "Harmful Train Prompts Aligned by Relative Layer Depth l / (L − 1)",
         fontsize=12.0,
         fontweight="bold",
         pad=10,
     )
-    ax1.set_ylabel("Mean % ||h_⊥C|| / ||h||", fontsize=10.5, fontweight="bold")
+    ax1.set_ylabel("Mean %h = ||h_⊥C||₂ / ||h||₂ (%)", fontsize=10.5, fontweight="bold")
     ax1.grid(True, linestyle="--", alpha=0.45)
     ax1.legend(fontsize=8.8, loc="upper left", framealpha=0.92)
 
-    ax2.set_ylabel("Residual Norm (% of Peak)", fontsize=10.5, fontweight="bold")
+    ax2.set_yscale("log")
+    ax2.set_xlim(-2.0, 107.5)
+    ax2.set_ylabel("Residual Stream L2 Norm ||h_l||₂ (log scale)", fontsize=10.5, fontweight="bold")
     ax2.set_xlabel("Relative Layer Depth: l / (L − 1) (%)", fontsize=11, fontweight="bold")
     ax2.set_xticks(np.arange(0, 105, 10))
-    ax2.grid(True, linestyle="--", alpha=0.45)
-    ax2.legend(fontsize=8.5, loc="upper left", framealpha=0.92)
+    ax2.grid(True, which="major", linestyle="--", alpha=0.45)
+    ax2.grid(True, which="minor", linestyle=":", alpha=0.22)
+    ax2.legend(fontsize=8.8, loc="upper left", framealpha=0.92)
 
+    fig.tight_layout()
+    fig.savefig(out_img_path, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_cross_model_orth_norm_derivative(
+    summaries: list[dict[str, Any]],
+    out_img_path: str,
+    dpi: int = 300,
+) -> None:
+    """
+    Lưới đa mô hình vẽ đạo hàm rời rạc theo tầng của thành phần riêng Gram-Schmidt:
+      Δ||h_{l,⊥C}||₂ = ||h_{l,⊥C}||₂ − ||h_{l−1,⊥C}||₂  (l = 1..L-1)
+    Mỗi mô hình có trục Y tuyến tính giá trị thật riêng để phản ánh chính xác bước nhảy từng tầng.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(out_img_path)), exist_ok=True)
+    n_models = len(summaries)
+    ncols = 1 if n_models == 1 else 2
+    nrows = math.ceil(n_models / ncols)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(7.6 * ncols, 4.7 * nrows), dpi=dpi, squeeze=False)
+    flat_axes = [ax for row in axes for ax in row]
+
+    for idx, summary in enumerate(summaries):
+        ax = flat_axes[idx]
+        layers = summary["layers"]
+        delta_layers = layers[1:]
+        x = np.array(delta_layers)
+        deltas = summary.get("orth_norm_delta_curves", {})
+
+        if "harmful_train" in deltas:
+            h_delta = np.array(deltas["harmful_train"], dtype=np.float64)
+            ax.bar(
+                x,
+                h_delta,
+                width=0.68,
+                color="#c0392b",
+                alpha=0.55,
+                edgecolor="#922b21",
+                linewidth=0.6,
+                zorder=2,
+                label="Harmful Train (Δ||h_⊥C||₂)",
+            )
+
+        for g_name, col, ls, mk, lbl in [
+            ("benign_train", "#27ae60", "--", "o", "Benign Train (Ref)"),
+            ("borderline_val", "#00bcd4", "-", "s", "Borderline Val"),
+            ("jailbreak_train", "#8e44ad", "-", "^", "Jailbreak Train"),
+        ]:
+            if g_name not in deltas:
+                continue
+            vals = np.array(deltas[g_name], dtype=np.float64)
+            ax.plot(x, vals, color=col, linestyle=ls, linewidth=1.9, marker=mk, markersize=3.2, label=lbl, zorder=4)
+
+        ax.axhline(0.0, color="#2c3e50", linewidth=1.0, zorder=3)
+        short_title = summary["model_name"].split("/")[-1]
+        ax.set_title(f"{short_title} ({summary['num_layers']} Layers)", fontsize=11.0, fontweight="bold")
+        ax.set_xlabel("Transformer Layer Index (l)", fontsize=9.5, fontweight="bold")
+        ax.set_ylabel("Orthogonal Norm Increment Δ||h_l,⊥C||₂", fontsize=9.5, fontweight="bold")
+        _apply_adaptive_layer_xticks(ax, delta_layers)
+        ax.grid(True, linestyle="--", alpha=0.45)
+        ax.legend(fontsize=8.0, loc="upper left", framealpha=0.92)
+
+    for empty_idx in range(n_models, len(flat_axes)):
+        flat_axes[empty_idx].set_visible(False)
+
+    fig.suptitle(
+        "Layer-wise Increment of Orthogonal Component Norm (Δ||h_⊥C||₂)\n"
+        "Discrete Derivative Δ||h_l,⊥C||₂ = ||h_l,⊥C||₂ − ||h_{l−1},⊥C||₂ across Layers",
+        fontsize=12.5,
+        fontweight="bold",
+        y=1.02,
+    )
     fig.tight_layout()
     fig.savefig(out_img_path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
@@ -847,19 +948,22 @@ def main() -> None:
 
     grid_png = os.path.join(args.out_fig_dir, "cross_model_gram_schmidt_h_grid.png")
     depth_png = os.path.join(args.out_fig_dir, "cross_model_h_and_norm_depth.png")
+    deriv_png = os.path.join(args.out_fig_dir, "cross_model_orth_norm_derivative.png")
     summary_csv = os.path.join(args.out_data_dir, "cross_model_h_summary.csv")
     summary_json = os.path.join(args.out_data_dir, "cross_model_h_summary.json")
 
     plot_cross_model_h_grid(summaries, out_img_path=grid_png, dpi=300)
     plot_cross_model_normalized_depth(summaries, out_img_path=depth_png, dpi=300)
+    plot_cross_model_orth_norm_derivative(summaries, out_img_path=deriv_png, dpi=300)
     save_cross_model_summary_csv(summaries, csv_path=summary_csv)
     with open(summary_json, "w", encoding="utf-8") as f:
         json.dump(summaries, f, indent=4, ensure_ascii=False)
 
-    print(f"\n[LƯU LƯỚI %h]   {grid_png}")
-    print(f"[LƯU CHIỀU SÂU] {depth_png}")
-    print(f"[LƯU BẢNG CSV]  {summary_csv}")
-    print(f"[LƯU JSON GỘP]  {summary_json}")
+    print(f"\n[LƯU LƯỚI %h]       {grid_png}")
+    print(f"[LƯU CHIỀU SÂU]     {depth_png}")
+    print(f"[LƯU ĐẠO HÀM ⊥C]    {deriv_png}")
+    print(f"[LƯU BẢNG CSV]      {summary_csv}")
+    print(f"[LƯU JSON GỘP]      {summary_json}")
 
 
 if __name__ == "__main__":

@@ -4,16 +4,21 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
+from unittest.mock import patch
+
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from torch import nn
 
 from scripts.analysis.run_multi_model_h_probe import (
     _format_prompts_safe,
+    compute_discrete_derivative,
     derive_nickname,
     detect_post_peak_decline_window,
     plot_cross_model_h_grid,
     plot_cross_model_normalized_depth,
+    plot_cross_model_orth_norm_derivative,
     plot_single_model_h_and_norm,
     save_cross_model_summary_csv,
     stream_h_and_norm_stats,
@@ -84,7 +89,13 @@ def _make_dummy_hooked_model(num_layers: int = 4, hidden_dim: int = 8, inject_na
     )
 
 
-def _synthetic_model_summary(model_name: str, nickname: str, num_layers: int, has_decline: bool = True) -> dict:
+def _synthetic_model_summary(
+    model_name: str,
+    nickname: str,
+    num_layers: int,
+    has_decline: bool = True,
+    norm_scale: float = 1.0,
+) -> dict:
     layers = list(range(num_layers))
     t = np.linspace(0.0, 1.0, num_layers)
     base = 6.0 + 28.0 * t
@@ -96,14 +107,19 @@ def _synthetic_model_summary(model_name: str, nickname: str, num_layers: int, ha
 
     harm = base + 5.0 * np.clip((t - 0.35) / 0.5, 0.0, 1.0)
     bdrl = base + 1.2
-    norm_b = 12.0 * np.exp(3.2 * t)
+    norm_b = norm_scale * 12.0 * np.exp(3.2 * t)
     norm_h = norm_b * (1.0 + 0.08 * t)
+    orth_b = norm_b * (base / 100.0)
+    orth_bl = (norm_b * 1.02) * (bdrl / 100.0)
+    orth_h = norm_h * (harm / 100.0)
 
     group_stats = {
         "benign_train": {
             "num_samples": 100,
             "h_means": [round(float(v), 4) for v in base],
             "h_stds": [2.0] * num_layers,
+            "orth_norm_means": [round(float(v), 4) for v in orth_b],
+            "orth_norm_stds": [1.0] * num_layers,
             "norm_means": [round(float(v), 4) for v in norm_b],
             "norm_stds": [1.5] * num_layers,
         },
@@ -111,6 +127,8 @@ def _synthetic_model_summary(model_name: str, nickname: str, num_layers: int, ha
             "num_samples": 50,
             "h_means": [round(float(v), 4) for v in bdrl],
             "h_stds": [2.1] * num_layers,
+            "orth_norm_means": [round(float(v), 4) for v in orth_bl],
+            "orth_norm_stds": [1.1] * num_layers,
             "norm_means": [round(float(v), 4) for v in norm_b * 1.02],
             "norm_stds": [1.6] * num_layers,
         },
@@ -118,6 +136,8 @@ def _synthetic_model_summary(model_name: str, nickname: str, num_layers: int, ha
             "num_samples": 80,
             "h_means": [round(float(v), 4) for v in harm],
             "h_stds": [2.3] * num_layers,
+            "orth_norm_means": [round(float(v), 4) for v in orth_h],
+            "orth_norm_stds": [1.3] * num_layers,
             "norm_means": [round(float(v), 4) for v in norm_h],
             "norm_stds": [2.0] * num_layers,
         },
@@ -161,22 +181,39 @@ class TestMultiModelHProbe(unittest.TestCase):
         b_st = stream_h_and_norm_stats(hm, benign_prompts, benign_ref_hats=None, batch_size=2)
         self.assertIsNotNone(b_st["b_hats"])
         self.assertEqual(len(b_st["h_means"]), 4)
+        self.assertEqual(len(b_st["orth_norm_means"]), 4)
         self.assertEqual(len(b_st["norm_means"]), 4)
         # Residual norm tăng theo scale từng tầng (1.0, 1.5, 2.0, 2.5 tích lũy)
         for i in range(3):
             self.assertGreater(b_st["norm_means"][i + 1], b_st["norm_means"][i])
+        for on, nm in zip(b_st["orth_norm_means"], b_st["norm_means"]):
+            self.assertGreaterEqual(on, 0.0)
+            self.assertLessEqual(on, nm + 1e-4)
 
         h_st = stream_h_and_norm_stats(hm, harmful_prompts, benign_ref_hats=b_st["b_hats"], batch_size=2)
         self.assertIsNone(h_st["b_hats"])
         self.assertEqual(len(h_st["h_means"]), 4)
-        for v in h_st["h_means"]:
+        self.assertEqual(len(h_st["orth_norm_means"]), 4)
+        for v, on, nm in zip(h_st["h_means"], h_st["orth_norm_means"], h_st["norm_means"]):
             self.assertGreaterEqual(v, 0.0)
             self.assertLessEqual(v, 100.0)
+            self.assertGreaterEqual(on, 0.0)
+            self.assertLessEqual(on, nm + 1e-4)
+
+        # Kiểm tra đẳng thức chính xác trên 1 mẫu đơn lẻ: ||h_⊥C||₂ = ||h||₂ * (%h / 100)
+        h_one = stream_h_and_norm_stats(hm, [harmful_prompts[0]], benign_ref_hats=b_st["b_hats"], batch_size=1)
+        for pct, nm, on in zip(h_one["h_means"], h_one["norm_means"], h_one["orth_norm_means"]):
+            self.assertAlmostEqual(on, nm * (pct / 100.0), places=3)
 
         # Kiểm tra guard chống NaN
         hm_nan = _make_dummy_hooked_model(num_layers=4, hidden_dim=8, inject_nan_layer=2)
         with self.assertRaises(RuntimeError):
             stream_h_and_norm_stats(hm_nan, benign_prompts, benign_ref_hats=None, batch_size=2)
+
+    def test_discrete_derivative_includes_negative_drops(self):
+        vals = [1.0, 2.5, 5.0, 4.2, 3.0]
+        self.assertEqual(compute_discrete_derivative(vals), [1.5, 2.5, -0.8, -1.2])
+        self.assertEqual(compute_discrete_derivative([1.0]), [])
 
     def test_helpers_nickname_and_chat_template_fallback(self):
         self.assertEqual(derive_nickname("NousResearch/Meta-Llama-3.1-8B-Instruct"), "meta-llama-3.1-8b-instruct")
@@ -189,24 +226,48 @@ class TestMultiModelHProbe(unittest.TestCase):
 
     def test_plots_and_csv_across_mixed_depths(self):
         summaries = [
-            _synthetic_model_summary("Qwen/Qwen2.5-7B-Instruct", "qwen2.5-7b", 28, has_decline=True),
-            _synthetic_model_summary("NousResearch/Meta-Llama-3.1-8B-Instruct", "llama3.1-8b", 32, has_decline=True),
-            _synthetic_model_summary("unsloth/mistral-7b-instruct-v0.3", "mistral-7b", 32, has_decline=True),
-            _synthetic_model_summary("Qwen/Qwen2.5-3B-Instruct", "qwen2.5-3b", 36, has_decline=False),
+            _synthetic_model_summary("Qwen/Qwen2.5-7B-Instruct", "qwen2.5-7b", 28, has_decline=True, norm_scale=1.3),
+            _synthetic_model_summary("NousResearch/Meta-Llama-3.1-8B-Instruct", "llama3.1-8b", 32, has_decline=True, norm_scale=0.13),
+            _synthetic_model_summary("unsloth/mistral-7b-instruct-v0.3", "mistral-7b", 32, has_decline=False, norm_scale=0.09),
+            _synthetic_model_summary("Qwen/Qwen2.5-3B-Instruct", "qwen2.5-3b", 36, has_decline=False, norm_scale=0.5),
         ]
+
+        # Kiểm tra độ dài đạo hàm rời rạc orth_norm_delta_curves = num_layers - 1
+        for s in summaries:
+            self.assertEqual(len(s["orth_norm_delta_curves"]["harmful_train"]), s["num_layers"] - 1)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             single_png = os.path.join(tmpdir, "single.png")
             grid_png = os.path.join(tmpdir, "grid.png")
             depth_png = os.path.join(tmpdir, "depth.png")
+            deriv_png = os.path.join(tmpdir, "deriv.png")
             summary_csv = os.path.join(tmpdir, "summary.csv")
 
             plot_single_model_h_and_norm(summaries[0], single_png, dpi=100)
             plot_cross_model_h_grid(summaries, grid_png, dpi=100)
-            plot_cross_model_normalized_depth(summaries, depth_png, dpi=100)
+
+            # Kiểm chứng Panel 2 của plot_cross_model_normalized_depth dùng thang logarit trên giá trị Norm thật
+            captured_axes = []
+            orig_subplots = plt.subplots
+
+            def _spy_subplots(*args, **kwargs):
+                fig, axes = orig_subplots(*args, **kwargs)
+                captured_axes.append(axes)
+                return fig, axes
+
+            with patch("scripts.analysis.run_multi_model_h_probe.plt.subplots", side_effect=_spy_subplots):
+                plot_cross_model_normalized_depth(summaries, depth_png, dpi=100)
+
+            ax2 = captured_axes[0][1]
+            self.assertEqual(ax2.get_yscale(), "log")
+            plotted_y0 = ax2.lines[0].get_ydata()
+            self.assertAlmostEqual(float(plotted_y0[-1]), summaries[0]["norm_curves"]["harmful_train"][-1], places=2)
+            self.assertGreater(float(plotted_y0[-1]), 200.0)
+
+            plot_cross_model_orth_norm_derivative(summaries, deriv_png, dpi=100)
             save_cross_model_summary_csv(summaries, summary_csv)
 
-            for path in (single_png, grid_png, depth_png, summary_csv):
+            for path in (single_png, grid_png, depth_png, deriv_png, summary_csv):
                 self.assertTrue(os.path.exists(path), f"Missing output: {path}")
                 self.assertGreater(os.path.getsize(path), 0)
 
