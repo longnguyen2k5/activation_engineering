@@ -19,7 +19,7 @@ if [[ ! -d "data/instructions" || ! -d "src" || ! -d "scripts" ]]; then
 fi
 
 JUDGE_MODE=${1:-"local"}
-NUM_SAMPLES=${2:-2000}
+NUM_SAMPLES=${2:-0}
 shift 2 2>/dev/null || true
 
 START_TIME=$(date +%s)
@@ -40,8 +40,9 @@ python scripts/analysis/run_model_screening.py \
         "01-ai/Yi-1.5-6B-Chat" \
         "deepseek-ai/deepseek-llm-7b-chat" \
         "NousResearch/Meta-Llama-3-8B-Instruct" \
-    --group_preset "train_core" \
+    --group_preset "train_all" \
     --num_samples "$NUM_SAMPLES" \
+    --benign_h_cap 0 \
     --probe_batch_size 8 \
     --gen_batch_size 16 \
     --max_batch_tokens 4096 \
