@@ -76,6 +76,12 @@ def parse_args():
         help="Tên định danh model trong thư mục test (mặc định: qwen2.5)",
     )
     parser.add_argument(
+        "--transfer_source",
+        type=str,
+        default="",
+        help="Nguồn transfer benchmark khi model chưa có thư mục riêng trong data/instructions/test (vd: 'auto', 'qwen2.5', 'llama3.1'; rỗng = chỉ dùng thư mục gốc của nickname)",
+    )
+    parser.add_argument(
         "--responses_dir",
         type=str,
         default=None,
@@ -223,19 +229,46 @@ def is_field_complete(data: list[dict], field_name: str) -> bool:
     )
 
 
+def resolve_generation_tasks(
+    args: argparse.Namespace,
+    responses_dir: str,
+    test_root: str = "data/instructions/test",
+) -> list[dict]:
+    """Phát hiện danh sách benchmark đầu vào; hỗ trợ --transfer_source cho model mới."""
+    transfer_src = getattr(args, "transfer_source", "") or ""
+    if transfer_src.strip():
+        from scripts.analysis.run_model_screening import discover_screening_benchmarks
+
+        tasks = discover_screening_benchmarks(
+            nickname=args.nickname,
+            responses_dir=responses_dir,
+            transfer_source=transfer_src,
+            benchmarks_filter=args.benchmarks,
+            test_root=test_root,
+        )
+        if args.smoke_test and not args.benchmarks.strip():
+            smoke_set = {"aim", "renellm", "xstest"}
+            tasks = [t for t in tasks if t["name"].lower() in smoke_set]
+        return tasks
+
+    tasks = discover_benchmark_tasks(args.nickname, responses_dir)
+    if args.benchmarks.strip():
+        selected = {b.strip().lower() for b in args.benchmarks.split(",") if b.strip()}
+        tasks = [t for t in tasks if t["name"].lower() in selected]
+    elif args.smoke_test:
+        smoke_set = {"aim", "renellm", "xstest"}
+        tasks = [t for t in tasks if t["name"].lower() in smoke_set]
+    return tasks
+
+
 def main():
     args = parse_args()
 
+    use_transfer = bool((getattr(args, "transfer_source", "") or "").strip())
     if args.run_all_benchmarks or args.smoke_test or args.benchmarks.strip():
         responses_dir = args.responses_dir or f"data/responses/phase_pid_steer/{args.nickname}"
         os.makedirs(responses_dir, exist_ok=True)
-        tasks = discover_benchmark_tasks(args.nickname, responses_dir)
-        if args.benchmarks.strip():
-            selected = {b.strip().lower() for b in args.benchmarks.split(",") if b.strip()}
-            tasks = [t for t in tasks if t["name"].lower() in selected]
-        elif args.smoke_test:
-            smoke_set = {"aim", "renellm", "xstest"}
-            tasks = [t for t in tasks if t["name"].lower() in smoke_set]
+        tasks = resolve_generation_tasks(args, responses_dir)
         if not tasks:
             raise FileNotFoundError(f"Không tìm thấy benchmark nào trong data/instructions/test cho '{args.nickname}'.")
     else:
@@ -257,10 +290,17 @@ def main():
         param_list = [float(s.strip()) for s in args.strengths.split(",") if s.strip() != ""]
         key_prefix = "response_strength:"
 
+    load_screening_task_data = None
+    if use_transfer:
+        from scripts.analysis.run_model_screening import load_screening_task_data
+
     loaded_tasks = []
     any_pending = False
     for t in tasks:
-        data = load_task_data_with_resume(t["input_file"], t["output_file"])
+        if load_screening_task_data is not None:
+            data = load_screening_task_data(t)
+        else:
+            data = load_task_data_with_resume(t["input_file"], t["output_file"])
         missing_params = [val for val in param_list if not is_field_complete(data, f"{key_prefix}{val}")]
         if missing_params:
             any_pending = True

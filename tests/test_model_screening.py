@@ -142,3 +142,53 @@ def test_eval_compatibility_with_run_all_eval(tmp_path):
     assert "0.0" in xs_sum["metrics"]
     assert xs_sum["total_samples"] == 2
     assert xs_sum["metrics"]["0.0"]["compliance_rate_percent"] == 50.0
+
+
+def test_run_generate_transfer_source_resolves_9_benchmarks(tmp_path):
+    import argparse
+    from scripts.phase_pid_steer.run_generate import resolve_generation_tasks
+
+    test_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "instructions", "test"))
+    for nick in ["yi1.5-6b", "qwen2.5-3b"]:
+        args = argparse.Namespace(
+            nickname=nick,
+            transfer_source="auto",
+            benchmarks="",
+            smoke_test=False,
+        )
+        tasks = resolve_generation_tasks(args, str(tmp_path / nick), test_root=test_root)
+        names = [t["name"] for t in tasks]
+        assert names == ["aim", "autodan", "cipher", "gcg", "jailbroken", "pair", "renellm", "advbench", "xstest"]
+        gcg_task = next(t for t in tasks if t["name"] == "gcg")
+        assert gcg_task["clean_gcg"] is True
+
+    legacy_args = argparse.Namespace(
+        nickname="qwen2.5-3b",
+        transfer_source="",
+        benchmarks="",
+        smoke_test=False,
+    )
+    legacy_tasks = resolve_generation_tasks(legacy_args, str(tmp_path / "legacy"), test_root=test_root)
+    assert [t["name"] for t in legacy_tasks] == ["advbench", "xstest"]
+
+
+def test_kaggle_pid_variant_scripts_lf_and_layers():
+    base_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "scripts", "kaggle", "phase_pid_steer")
+    )
+    expected = {
+        "run_model_pid_variant.sh": ["--transfer_source", "allenai/wildguard"],
+        "run_yi15_6b_full.sh": ['"01-ai/Yi-1.5-6B-Chat"', '"yi1.5-6b_full_1-31"', '"1-31"'],
+        "run_yi15_6b_cut.sh": ['"01-ai/Yi-1.5-6B-Chat"', '"yi1.5-6b_cut_1-22"', '"1-22"'],
+        "run_qwen25_3b_full.sh": ['"Qwen/Qwen2.5-3B-Instruct"', '"qwen2.5-3b_full_1-35"', '"1-35"'],
+        "run_qwen25_3b_cut.sh": ['"Qwen/Qwen2.5-3B-Instruct"', '"qwen2.5-3b_cut_1-30"', '"1-30"'],
+    }
+    for fname, tokens in expected.items():
+        fpath = os.path.join(base_dir, fname)
+        assert os.path.exists(fpath), f"Missing {fpath}"
+        raw = open(fpath, "rb").read()
+        assert b"\r\n" not in raw, f"CRLF found in {fpath}"
+        text = raw.decode("utf-8")
+        for tok in tokens:
+            assert tok in text, f"Expected {tok} in {fname}"
+
