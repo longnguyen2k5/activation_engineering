@@ -91,5 +91,5 @@ pytest
 - **Heimersheim & Turner (2023):** *Residual stream norms grow exponentially over the forward pass.*
 - **Vu & Nguyen (2025):** *Angular Steering: Behavior Control via Rotation in Activation Space* (NeurIPS 2025).
 - **Nguyen et al. (2026):** *Activation Steering with a Feedback Controller* (ICLR 2026).
-- **Sheng et al. (2025):** *AlphaSteer: Learning Refusal Steering with Principled Null-Space Constraint.*
+- **Sheng et al. (2026):** *AlphaSteer: Learning Refusal Steering with Principled Null-Space Constraint* (ICLR 2026).
 - **Han et al. (2024):** *WildGuard: Open One-Stop Moderation Tools for Safety Risks, Jailbreaks, and Refusals of LLMs* (NeurIPS 2024).
